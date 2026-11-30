@@ -47,7 +47,7 @@ harness doesn't stub yet, add the stub to the harness.
 
 1. **Options / credentials**: `opt()`, `credentials()`. Constants `P20LINK_API_KEY` / `P20LINK_API_SECRET` override settings.
 2. **Identifier guards**: `guard_show()` (podcast:guid or numeric feed id, lowercased, `[A-Za-z0-9-]{1,64}`), `guard_episode()` (arbitrary guid, control chars stripped, max 512). Every visitor-supplied id goes through these.
-3. **Database**: `p20link_cache` (one row per show/episode, keyed on `md5(show|episode)`; carries the derived Fountain URL in `fountain_url` / `fountain_date` and the feed URL in `feed_url` for Podcast Guru's md5 addressing) and `p20link_log`. Created by `create_tables()` on activation **and** on the next admin load (`maybe_create_tables()`), because deployment is by direct file overwrite and activation hooks don't fire.
+3. **Database**: `p20link_links` (short share links: one permanent 6-char code per show/episode pair, `lookup_hash` = `row_hash()`, created by `maybe_create_links_table()` on plugin load because activation hooks don't fire; `LINKS_TABLE_VERSION`), `p20link_cache` (one row per show/episode, keyed on `md5(show|episode)`; carries the derived Fountain URL in `fountain_url` / `fountain_date` and the feed URL in `feed_url` for Podcast Guru's md5 addressing) and `p20link_log`. Created by `create_tables()` on activation **and** on the next admin load (`maybe_create_tables()`), because deployment is by direct file overwrite and activation hooks don't fire.
 4. **Podcast Index API**: `api_headers()` (sha1 auth), `api_get()`, `fetch_show()`, `fetch_episode()`. Negative caching via `neg_ttl()` / `neg_key()`.
 5. **Resolution**: `resolve_release()` is cache-first, refreshes stale rows on the `shutdown` hook (`run_queued_refresh()`), and returns the show even when the episode is unknown (`episode_missing`).
 6. **Apps**: `app_registry()` and `app_link()` (the URL patterns), plus per-app settings, ordering and icon helpers. Fountain alone needs an id lookup: `fountain_id()` / `fountain_lookup()` / `fountain_derive()` (see Gotchas); its derived URL is remembered on the cache row for 30 days.
@@ -57,7 +57,7 @@ harness doesn't stub yet, add the stub to the harness.
 
 ## Conventions and invariants (do not break these)
 
-- **Naming/isolation**: everything is prefixed `p20link` / `p20l_` / `P20_Link_` (options `p20link_*`, tables `{prefix}p20link_*`, shortcode `[p20link]`, AJAX actions `p20link_*`, nonces `p20link_search` / `p20link_log`, asset handle `p20-link`). Keep new names inside that namespace.
+- **Naming/isolation**: everything is prefixed `p20link` / `p20l_` / `P20_Link_` (options `p20link_*`, tables `{prefix}p20link_*`, shortcode `[p20link]`, AJAX actions `p20link_*`, nonces `p20link_search` / `p20link_log` / `p20link_mint`, asset handle `p20-link`). Keep new names inside that namespace.
 - **Output escaping**: every value reaching HTML is escaped (`esc_html` / `esc_attr` / `esc_url`). The inline JS builds DOM with `textContent`, never `innerHTML` with data.
 - **Outbound HTTP**: always `redirection => 0` (SSRF hardening), short timeouts, Podcast Index only. Never follow a remote redirect.
 - **Rate limits are per-IP on `REMOTE_ADDR` only** (never `X-Forwarded-For`). Upstream lookups driven by visitor-supplied ids spend the `resolve` budget (`may_call_upstream()`); cached serves and remembered misses are free.
@@ -65,6 +65,7 @@ harness doesn't stub yet, add the stub to the harness.
 - **Failure policy**: a definitive answer (HTTP 200 with an empty feed/episode, or 404) is remembered for an hour on the Podcast Index side and 30 minutes for Fountain lookups (`FOUNTAIN_FAIL_TTL`); anything unreliable (timeout, 5xx, 401/403, undecodable body) for 30 seconds. Stale cache rows keep serving through an outage.
 - **Graceful degradation**: an app whose link can't be built is omitted; an app that can only link the show gets "(opens the show)"; an unknown episode degrades to the show with a notice. Exception: Fountain never omits - it degrades episode → show → `fountain.fm/discover` and says "(opens Fountain)" when it lands on discover.
 - **No secrets in output**: the API secret is never echoed (settings show a placeholder; a blank field keeps the stored secret).
+- **Short links** (`/{page}/{code}/`): served on `parse_request` (`maybe_resolve_short_link()`), no rewrite rules. Only a code-shaped last segment under a published page holding `[p20link]` is touched, a real child page wins, unknown codes render the parent page (HTTP 200, search UI + notice, noindex). Codes are minted only by the Share button (`ajax_mint_link()`, only for `?show=` requests, only for ids that resolve), never on a page view. `request_arg()` (not `get_arg()`) is the read path for show/episode; `page_url()` returns the short URL for a short-link request; `redirect_canonical` is suppressed for them. Legacy `?show=` links keep working untouched.
 - Bump `NEG_SCHEMA` if you change what a remembered miss means; bump `TABLE_VERSION` if a `CREATE TABLE` changes.
 
 ## External facts and where they came from
