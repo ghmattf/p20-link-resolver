@@ -6,6 +6,8 @@ define( 'ABSPATH', __DIR__ . '/' );
 define( 'HOUR_IN_SECONDS', 3600 );
 define( 'MINUTE_IN_SECONDS', 60 );
 define( 'DAY_IN_SECONDS', 86400 );
+define( 'MB_IN_BYTES', 1048576 );
+$GLOBALS['upload_base'] = sys_get_temp_dir() . '/p20_cards_' . getmypid();
 
 $GLOBALS['opts']       = array( 'p20link_api_key' => 'KEY', 'p20link_api_secret' => 'SECRET' );
 $GLOBALS['transients'] = array();
@@ -43,6 +45,23 @@ function get_post() { return isset( $GLOBALS['fake_post'] ) ? $GLOBALS['fake_pos
 function has_shortcode( $content, $tag ) { return false !== strpos( (string) $content, '[' . $tag ); }
 function get_bloginfo( $k = '' ) { return 'Example Podcasts'; }
 class WP_Error {}
+function get_the_title() { return 'Podcast Link'; }
+function untrailingslashit( $s ) { return rtrim( (string) $s, '/' ); }
+function trailingslashit( $s ) { return rtrim( (string) $s, '/' ) . '/'; }
+function set_url_scheme( $u ) { return $u; }
+function wp_mkdir_p( $d ) { return is_dir( $d ) || mkdir( $d, 0777, true ); }
+function wp_rand( $a, $b ) { return $b; } // Never 1: card pruning stays out of the way.
+function wp_upload_dir() {
+	$base = $GLOBALS['upload_base'];
+	return array( 'basedir' => $base, 'baseurl' => 'https://example.test/wp-content/uploads', 'error' => false );
+}
+function wp_safe_remote_get( $url, $args ) {
+	$GLOBALS['http_log'][] = array( $url, $args );
+	if ( false !== strpos( $url, 'img/' ) && isset( $GLOBALS['cover_bytes'] ) ) {
+		return array( 'code' => 200, 'body' => $GLOBALS['cover_bytes'] );
+	}
+	return array( 'code' => 404, 'body' => '' );
+}
 function add_query_arg( $args, $url ) {
 	return $url . ( false === strpos( $url, '?' ) ? '?' : '&' ) . http_build_query( $args, '', '&', PHP_QUERY_RFC3986 );
 }
@@ -577,7 +596,8 @@ echo "<title>Theme Title</title>\n";
 $o->output_social_preview_meta();
 $o->og_buffer_end();
 $out = ob_get_clean();
-check( 'og buffer: our og:title emitted', false !== strpos( $out, 'og:title' ) && false !== strpos( $out, 'Podcasting 2.0' ) );
+check( 'og buffer: our og:title emitted', false !== strpos( $out, 'og:title' ) && false !== strpos( $out, 'content="Podcasting 2.0"' ) );
+check( 'preview: show description is "{show} by {author}. Listen ..."', false !== strpos( $out, 'content="Podcasting 2.0 by Adam. Listen with your favorite podcast app."' ) );
 check( 'og buffer: theme blank og:description stripped', false === strpos( $out, 'content=" "' ) && 1 === substr_count( $out, 'og:description' ) );
 check( 'og buffer: theme twitter card replaced', 1 === substr_count( $out, 'twitter:card' ) );
 check( 'og buffer: non-og head tags kept', false !== strpos( $out, '<title>Theme Title</title>' ) );
@@ -607,6 +627,109 @@ $out = ob_get_clean();
 check( 'og buffer: failed resolve keeps theme tags', false !== strpos( $out, 'content=" "' ) && false === strpos( $out, 'og:title' ) );
 unset( $_GET['show'], $GLOBALS['is_singular'], $GLOBALS['fake_post'] );
 $GLOBALS['opts']['p20link_social_preview'] = 'on';
+
+// --- composed preview cards (GD): card, tags, caching, fallbacks ---
+$cover_im = imagecreatetruecolor( 600, 600 );
+imagefilledrectangle( $cover_im, 0, 0, 600, 600, imagecolorallocate( $cover_im, 200, 60, 40 ) );
+ob_start();
+imagejpeg( $cover_im, null, 90 );
+$GLOBALS['cover_bytes'] = ob_get_clean();
+imagedestroy( $cover_im );
+$GLOBALS['is_singular'] = true;
+$GLOBALS['fake_post']   = (object) array( 'post_content' => '[p20link show="abc-guid"]' );
+$_GET['show']           = 'abc-guid';
+unset( $_GET['episode'] );
+$GLOBALS['opts']['p20link_social_preview'] = 'on';
+$GLOBALS['opts']['p20link_card_enabled']   = true;
+$flush_limits = function () use ( $o ) {
+	$mp = new ReflectionProperty( $o, 'card_memo' );
+	$mp->setAccessible( true );
+	$mp->setValue( $o, array() );
+	foreach ( array_keys( $GLOBALS['transients'] ) as $tk ) {
+		if ( 0 === strpos( $tk, 'p20l_rl_' ) || 0 === strpos( $tk, 'p20l_card_fail_' ) ) {
+			unset( $GLOBALS['transients'][ $tk ] );
+		}
+	}
+};
+$flush_limits();
+
+if ( P20_Link_Resolver_Card::available() ) {
+	ob_start();
+	$o->output_social_preview_meta();
+	$cards_out = ob_get_clean();
+	check( 'cards: og:image is the composed wide card', 1 === preg_match( '#og:image" content="https://example.test/wp-content/uploads/p20-link-resolver/cards/[0-9a-f]{40}-wide\.jpg"#', $cards_out ) );
+	check( 'cards: square variant added as a second og:image', 1 === preg_match( '#-square\.jpg"#', $cards_out ) );
+	check( 'cards: wide width/height/type declared', false !== strpos( $cards_out, 'og:image:width" content="1200"' ) && false !== strpos( $cards_out, 'og:image:height" content="630"' ) && false !== strpos( $cards_out, 'og:image:type" content="image/jpeg"' ) );
+	check( 'cards: alt text on og and twitter', false !== strpos( $cards_out, 'og:image:alt" content="Artwork for Podcasting 2.0"' ) && false !== strpos( $cards_out, 'twitter:image:alt' ) );
+	check( 'cards: twitter card is large', false !== strpos( $cards_out, 'twitter:card" content="summary_large_image"' ) );
+	$files = glob( $GLOBALS['upload_base'] . '/p20-link-resolver/cards/*.jpg' );
+	check( 'cards: both files written', 2 === count( $files ) );
+	$wide = glob( $GLOBALS['upload_base'] . '/p20-link-resolver/cards/*-wide.jpg' );
+	$info = getimagesize( $wide[0] );
+	check( 'cards: wide file is a 1200x630 JPEG', 1200 === $info[0] && 630 === $info[1] && IMAGETYPE_JPEG === $info[2] );
+	check( 'cards: font written beside the cards dir', is_file( $GLOBALS['upload_base'] . '/p20-link-resolver/inter-bold-sub1.otf' ) );
+
+	// Second render: served from disk, no new artwork download.
+	$GLOBALS['http_log'] = array();
+	$flush_limits();
+	ob_start();
+	$o->output_social_preview_meta();
+	ob_end_clean();
+	$art_gets = array_filter( $GLOBALS['http_log'], function ( $h ) { return false !== strpos( $h[0], 'img/' ); } );
+	check( 'cards: second render downloads nothing', 0 === count( $art_gets ) );
+
+	// Episode: title alone, show in the description, card shows "from {show}".
+	$GLOBALS['http_mock'] = array(
+		'/podcasts/byguid' => array( 'code' => 200, 'body' => $feed_json ),
+		'/episodes/byguid' => array( 'code' => 200, 'body' => $ep_json ),
+	);
+	$_GET['episode'] = 'PC2084';
+	foreach ( array_keys( $GLOBALS['transients'] ) as $tk ) { unset( $GLOBALS['transients'][ $tk ] ); }
+	$GLOBALS['wpdb']->rows = array();
+	ob_start();
+	$o->output_social_preview_meta();
+	$ep_out = ob_get_clean();
+	check( 'preview: episode title stands alone', false !== strpos( $ep_out, 'og:title" content="Ep 1"' ) );
+	check( 'preview: episode description names the show', false !== strpos( $ep_out, 'content="Ep 1 from Podcasting 2.0. Listen with your favorite podcast app."' ) );
+	unset( $_GET['episode'] );
+
+	// Setting off -> plain artwork, no dimension tags.
+	$GLOBALS['opts']['p20link_card_enabled'] = false;
+	$flush_limits();
+	ob_start();
+	$o->output_social_preview_meta();
+	$plain_out = ob_get_clean();
+	check( 'cards: off -> plain artwork url', false !== strpos( $plain_out, 'og:image" content="https://img/art.jpg"' ) && false === strpos( $plain_out, 'og:image:width' ) );
+	$GLOBALS['opts']['p20link_card_enabled'] = true;
+
+	// A character the embedded font lacks -> plain artwork, no empty boxes.
+	check( 'cards: text_supported accepts Latin + punctuation', P20_Link_Resolver_Card::text_supported( "Caf\u{e9} \u{2014} it\u{2019}s \"ok\"" ) );
+	check( 'cards: text_supported rejects Cyrillic and CJK', ! P20_Link_Resolver_Card::text_supported( "\u{41f}\u{43e}\u{434}\u{43a}\u{430}\u{441}\u{442}" ) && ! P20_Link_Resolver_Card::text_supported( "\u{30dd}\u{30c3}\u{30c9}" ) );
+
+	// Artwork that cannot be fetched -> failure remembered, plain artwork used.
+	$GLOBALS['cover_bytes_saved'] = $GLOBALS['cover_bytes'];
+	unset( $GLOBALS['cover_bytes'] );
+	$flush_limits();
+	array_map( 'unlink', glob( $GLOBALS['upload_base'] . '/p20-link-resolver/cards/*.jpg' ) );
+	ob_start();
+	$o->output_social_preview_meta();
+	$fail_out = ob_get_clean();
+	check( 'cards: failed artwork fetch falls back to plain artwork', false !== strpos( $fail_out, 'og:image" content="https://img/art.jpg"' ) );
+	$fails = array_filter( array_keys( $GLOBALS['transients'] ), function ( $k ) { return 0 === strpos( $k, 'p20l_card_fail_' ); } );
+	check( 'cards: failure remembered', 1 === count( $fails ) );
+	$GLOBALS['cover_bytes'] = $GLOBALS['cover_bytes_saved'];
+} else {
+	echo "skip: GD/FreeType not available - card tests skipped\n";
+}
+// Per-IP card budget.
+$flush_limits();
+for ( $i = 0; $i < P20_Link_Resolver::CARD_RATE_MAX; $i++ ) { call( $o, 'is_rate_limited', 'card', P20_Link_Resolver::CARD_RATE_MAX, 60 ); }
+check( 'cards: card bucket exhausts at CARD_RATE_MAX', true === call( $o, 'is_rate_limited', 'card', P20_Link_Resolver::CARD_RATE_MAX, 60 ) );
+// Clean up.
+$rm = function ( $d ) use ( &$rm ) { foreach ( glob( $d . '/*' ) as $f ) { is_dir( $f ) ? $rm( $f ) : unlink( $f ); } @rmdir( $d ); };
+$rm( $GLOBALS['upload_base'] );
+unset( $_GET['show'], $GLOBALS['is_singular'], $GLOBALS['fake_post'] );
+$flush_limits();
 
 // --- fountain share-link search (paste a fountain.fm URL into the search box) ---
 // Reverse of /search/lookup: GET /v1/content/{type}:id:{20-char id} -> guid(s).
