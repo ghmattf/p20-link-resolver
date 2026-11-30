@@ -61,10 +61,8 @@ The single running list of open work. Rules for maintaining it are in `AGENTS.md
 - **Plan:** for the md5 form, scan cached rows and compare `md5(feed_url)` (the column exists since `TABLE_VERSION` 3); for slugs there is no offline path - either leave them on byterm or accept a "no exact match" hint. Confirm with the user which UX they want before building.
 
 ### 12. Short share links (port of music Pro O30, second half)
-- **Status:** Open (the user asked for the link-preview updates on 2026-11-30; the short-code links were not part of that request)
-- **What:** the music plugin's Share button mints a permanent `/{page}/k3x9q2/` link (table `{prefix}v4v_musiclink_pro_links`, served on `parse_request`, unknown code = the search page with a "not found" notice, HTTP 200 + noindex, legacy `?show=` links kept). This plugin still shares `?show=&episode=` URLs, whose guids are long.
-- **Where:** port from `ghmattf/v4v-musiclink-pro` `maybe_resolve_short_link()`, `ajax_mint_link()`, `link_mint()`, the share JS; here `page_url()` / `output_social_preview_meta()` / `render()` / `inline_js()`.
-- **Plan:** same design (code alphabet, mint on Share click, `INSERT IGNORE` retry, mint rate limit); `TABLE_VERSION` bump for the new table. Implement only on request.
+- **Status:** Done in 0.3.0 (branch `short-codes`) - delete this item once 0.3.0 is released and checked live.
+- **Check live:** a Share click on a `?show=` page, the short URL it returns, an unknown code, an old `?show=` link, and the short URL's preview in a link debugger.
 
 ## Closed decisions
 

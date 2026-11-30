@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0] - 2026-11-30
+
+- Short share links, ported from the music plugin (Pro 1.20.40). The Share button now gives `/{page}/k3x9q2/` instead of `?show=&episode=`. A code is 6 characters from `abcdefghjkmnpqrstuvwxyz23456789` (no 0, o, 1, l, i), is created the first time someone clicks Share on a link (never on a plain page view) and is the same code for that show/episode from then on. Codes live in a new `{prefix}p20link_links` table (unique code, unique show|episode hash, hit count, last hit) created by a load-time version check, so Clear-cache never breaks a shared link.
+- Served from `parse_request` - no rewrite rule and no permalink flush, works under any page slug. Only a code-shaped last segment under a published page holding `[p20link]` is handled, and a real child page with that slug always wins. The short URL is its own canonical / `og:url` (and carries the composed preview card); `redirect_canonical` leaves it alone.
+- Unknown code: the page loads with the search UI and "That link wasn't found. Search for the podcast below." - HTTP 200, `noindex` - instead of a 404.
+- The Share button asks `admin-ajax` for the short URL (nonce, 20 per minute per IP; the show - and episode, if any - must resolve in Podcast Index; pretty permalinks and a published page holding the shortcode required). Any failure falls back to the long URL as before. After the first click the button remembers the short link; sharing falls back to copy, then a copy prompt, when the browser drops the click's permission during the fetch (some iOS/Safari versions).
+- Legacy `?show=` / `&episode=` links are unchanged and keep working; hardcoded `[p20link show=...]` placements still share the page URL.
+- Not live-tested: minting, routing and the unknown-code fallback were exercised against stubs and a fake database; real MySQL (`dbDelta`, `INSERT IGNORE`) and WordPress's own request handling were not. Hit counts are stored but not shown in the admin yet.
+
 ## [0.2.0] - 2026-11-30
 
 - Link previews, ported from the music plugin (Pro 1.20.38 and 1.20.39). Open Graph / Twitter text: the title is now the episode (or show) title alone - the show moves into the description, which reads "{episode} from {show}. Listen with your favorite podcast app." or "{show} by {author}. Listen with your favorite podcast app." (pieces Podcast Index doesn't supply are dropped, not left as gaps). `og:image:alt` / `twitter:image:alt` ("Artwork for ...") are added.
