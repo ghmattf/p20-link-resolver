@@ -73,6 +73,9 @@ class P20_Link_Resolver {
 	const DIRECT_HIT_TTL      = 30 * DAY_IN_SECONDS; // Direct-input lookups (Apple id, Podverse web ids) are stable.
 	const DIRECT_SCHEMA       = 1;        // Bump to invalidate remembered direct-input lookups.
 	const CARD_RATE_MAX       = 12;       // Preview cards drawn per IP per minute.
+	const LINK_ALPHABET       = 'abcdefghjkmnpqrstuvwxyz23456789'; // Short-code characters: no 0/o/1/l/i.
+	const LINKS_TABLE_VERSION = 1;        // Bump when the short-links CREATE TABLE changes.
+	const MINT_RATE_MAX       = 20;       // Short codes minted per IP per minute.
 
 	/** HTTP status of the last Podcast Index call (0 = transport/undecodable). */
 	private $last_status = 0;
@@ -98,6 +101,15 @@ class P20_Link_Resolver {
 	/** True while our own wp_head output buffer is open. */
 	private $og_buffered = false;
 
+	/** The short link being served, or null: array( show, episode, code, url ). */
+	private $active_link = null;
+
+	/** True when /{page}/{code}/ was requested but the code is unknown. */
+	private $link_not_found = false;
+
+	/** Per-request memo of code lookups (code => row or false). */
+	private $link_memo = array();
+
 	/** Per-request memo of composed cards (hash => urls or null). */
 	private $card_memo = array();
 
@@ -107,6 +119,11 @@ class P20_Link_Resolver {
 	public function __construct() {
 		add_shortcode( 'p20link', array( $this, 'render' ) );
 		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_assets' ) );
+		add_action( 'parse_request', array( $this, 'maybe_resolve_short_link' ) );
+		add_filter( 'redirect_canonical', array( $this, 'keep_short_link_url' ) );
+		add_filter( 'wp_robots', array( $this, 'robots_for_unknown_link' ) );
+		add_action( 'wp_ajax_p20link_mint_link', array( $this, 'ajax_mint_link' ) );
+		add_action( 'wp_ajax_nopriv_p20link_mint_link', array( $this, 'ajax_mint_link' ) );
 		add_action( 'wp_head', array( $this, 'og_buffer_start' ), 0 );
 		add_action( 'wp_head', array( $this, 'output_social_preview_meta' ) );
 		add_action( 'wp_head', array( $this, 'og_buffer_end' ), 999 );
@@ -123,6 +140,7 @@ class P20_Link_Resolver {
 		add_action( 'admin_post_p20link_delete_cache_row', array( $this, 'handle_delete_cache_row' ) );
 		add_action( 'admin_post_p20link_clear_cache', array( $this, 'handle_clear_cache' ) );
 		add_action( 'shutdown', array( $this, 'run_queued_refresh' ) );
+		$this->maybe_create_links_table();
 	}
 
 	/* ------------------------------------------------------------------ *
@@ -171,6 +189,14 @@ class P20_Link_Resolver {
 		}
 		$raw = sanitize_text_field( wp_unslash( $_GET[ $key ] ) ); // phpcs:ignore WordPress.Security.NonceVerification
 		return 'show' === $key ? $this->guard_show( $raw ) : $this->guard_episode( $raw );
+	}
+
+	/** The show/episode a request names: a known short link, else the query string. */
+	private function request_arg( $key ) {
+		if ( null !== $this->active_link ) {
+			return 'show' === $key || 'episode' === $key ? $this->active_link[ $key ] : '';
+		}
+		return $this->get_arg( $key );
 	}
 
 	private static function encode_uri_component( $value ) {
@@ -1474,6 +1500,215 @@ class P20_Link_Resolver {
 	}
 
 	/* ------------------------------------------------------------------ *
+	 * Short share links: /{page}/{code}/
+	 * ------------------------------------------------------------------ */
+
+	private function links_table() {
+		global $wpdb;
+		return $wpdb->prefix . 'p20link_links';
+	}
+
+	/** Creates the short-links table on first load after a file overwrite (activation hooks never fire). */
+	private function maybe_create_links_table() {
+		if ( self::LINKS_TABLE_VERSION === (int) get_option( 'p20link_links_table_version' ) ) {
+			return;
+		}
+		global $wpdb;
+		$table   = $this->links_table();
+		$charset = $wpdb->get_charset_collate();
+
+		if ( ! function_exists( 'dbDelta' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+		}
+		dbDelta( "CREATE TABLE {$table} (
+			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+			code char(6) NOT NULL DEFAULT '',
+			lookup_hash char(32) NOT NULL DEFAULT '',
+			show_ref varchar(64) NOT NULL DEFAULT '',
+			episode_guid varchar(512) NOT NULL DEFAULT '',
+			created_at datetime NOT NULL,
+			last_hit_at datetime NULL,
+			hits bigint(20) unsigned NOT NULL DEFAULT 0,
+			PRIMARY KEY  (id),
+			UNIQUE KEY code (code),
+			UNIQUE KEY lookup_hash (lookup_hash)
+		) {$charset};" );
+
+		update_option( 'p20link_links_table_version', self::LINKS_TABLE_VERSION );
+	}
+
+	/** The row for a short code, or false. Memoized per request. */
+	private function link_get_by_code( $code ) {
+		global $wpdb;
+		if ( array_key_exists( $code, $this->link_memo ) ) {
+			return $this->link_memo[ $code ];
+		}
+		$table = $this->links_table();
+		$row   = $wpdb->get_row( $wpdb->prepare( "SELECT show_ref, episode_guid FROM {$table} WHERE code = %s", $code ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$this->link_memo[ $code ] = $row ? $row : false;
+		return $this->link_memo[ $code ];
+	}
+
+	private function link_count_hit( $code ) {
+		global $wpdb;
+		$table = $this->links_table();
+		$wpdb->query( $wpdb->prepare( "UPDATE {$table} SET hits = hits + 1, last_hit_at = %s WHERE code = %s", current_time( 'mysql' ), $code ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+	}
+
+	/**
+	 * The short code for a show/episode pair, minting one if it has none. One
+	 * code per link, forever: the pair's hash is unique, so concurrent first
+	 * shares converge on a single row. Returns '' when none could be stored.
+	 */
+	private function link_mint( $show, $episode ) {
+		global $wpdb;
+		$table = $this->links_table();
+		$hash  = $this->row_hash( $show, $episode );
+
+		$existing = $wpdb->get_var( $wpdb->prepare( "SELECT code FROM {$table} WHERE lookup_hash = %s", $hash ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		if ( $existing ) {
+			return (string) $existing;
+		}
+
+		$alphabet = self::LINK_ALPHABET;
+		$max      = strlen( $alphabet ) - 1;
+		for ( $attempt = 0; $attempt < 8; $attempt++ ) {
+			$code = '';
+			for ( $i = 0; $i < 6; $i++ ) {
+				$code .= $alphabet[ wp_rand( 0, $max ) ];
+			}
+			// INSERT IGNORE: a clash on the code (retry with another) or on the
+			// hash (someone minted this link first) inserts nothing instead of erroring.
+			$inserted = $wpdb->query( $wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				"INSERT IGNORE INTO {$table} (code, lookup_hash, show_ref, episode_guid, created_at, hits) VALUES (%s, %s, %s, %s, %s, 0)",
+				$code,
+				$hash,
+				strtolower( $show ),
+				$episode,
+				current_time( 'mysql' )
+			) );
+			if ( $inserted ) {
+				return $code;
+			}
+			$existing = $wpdb->get_var( $wpdb->prepare( "SELECT code FROM {$table} WHERE lookup_hash = %s", $hash ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			if ( $existing ) {
+				return (string) $existing;
+			}
+		}
+		return '';
+	}
+
+	/**
+	 * Serves /{page}/{code}/. Runs on parse_request, after WordPress matched
+	 * the path (to a page that does not exist, so it would 404) and before it
+	 * queries, so no rewrite rule or flush is needed and it works under any
+	 * page slug.
+	 *
+	 * Only a path whose last segment is shaped like a code AND whose parent is
+	 * a published page holding [p20link] is touched, and a real child page with
+	 * that slug always wins. A known code makes the request the parent page
+	 * with the code's show/episode; an unknown one makes it the parent page too
+	 * - HTTP 200, the search UI and a "not found" notice, noindex.
+	 */
+	public function maybe_resolve_short_link( $wp ) {
+		if ( is_admin() || ! is_object( $wp ) || empty( $wp->request ) ) {
+			return;
+		}
+		$request = trim( (string) $wp->request, '/' );
+		if ( false === strpos( $request, '/' ) ) {
+			return;
+		}
+		$parts = explode( '/', $request );
+		$code  = array_pop( $parts );
+		if ( 1 !== preg_match( '/^[' . self::LINK_ALPHABET . ']{6}$/', $code ) ) {
+			return;
+		}
+
+		$parent = get_page_by_path( implode( '/', $parts ) );
+		if ( ! $parent || 'publish' !== $parent->post_status || ! has_shortcode( $parent->post_content, 'p20link' ) ) {
+			return;
+		}
+		if ( get_page_by_path( $request ) ) {
+			return;
+		}
+
+		$wp->query_vars = array( 'page_id' => (int) $parent->ID );
+
+		$row = $this->link_get_by_code( $code );
+		if ( ! $row ) {
+			$this->link_not_found = true;
+			return;
+		}
+
+		$this->active_link = array(
+			'show'    => $row->show_ref,
+			'episode' => $row->episode_guid,
+			'code'    => $code,
+			'url'     => trailingslashit( get_permalink( $parent ) ) . $code . '/',
+		);
+		$this->link_count_hit( $code );
+	}
+
+	/** WordPress would "correct" /{page}/{code}/ to the bare page URL, losing the code - leave it alone. */
+	public function keep_short_link_url( $redirect_url ) {
+		return ( null !== $this->active_link || $this->link_not_found ) ? false : $redirect_url;
+	}
+
+	/** An unknown code's page is a "not found" notice, not content to index. */
+	public function robots_for_unknown_link( $robots ) {
+		if ( $this->link_not_found ) {
+			$robots['noindex'] = true;
+			$robots['follow']  = true;
+			unset( $robots['index'], $robots['max-image-preview'] );
+		}
+		return $robots;
+	}
+
+	/**
+	 * AJAX behind the Share button: returns the short URL for the link on
+	 * screen, minting its code on first use (only ever on a Share click). The
+	 * ids must resolve to a real show (and episode) - so the table cannot be
+	 * filled with junk - and the page must be a published page holding the
+	 * shortcode. The client falls back to the long URL on any error.
+	 */
+	public function ajax_mint_link() {
+		check_ajax_referer( 'p20link_mint', 'nonce' );
+
+		if ( $this->is_rate_limited( 'mint', self::MINT_RATE_MAX, MINUTE_IN_SECONDS ) ) {
+			wp_send_json_error( null, 429 );
+		}
+		// Short paths need pretty permalinks (/page/code/); plain ?page_id= sites keep the long URL.
+		if ( '' === (string) get_option( 'permalink_structure' ) ) {
+			wp_send_json_error( null, 400 );
+		}
+
+		$show    = isset( $_POST['show'] ) && ! is_array( $_POST['show'] ) ? $this->guard_show( sanitize_text_field( wp_unslash( $_POST['show'] ) ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+		$episode = isset( $_POST['episode'] ) && ! is_array( $_POST['episode'] ) ? $this->guard_episode( sanitize_text_field( wp_unslash( $_POST['episode'] ) ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification
+		$post_id = isset( $_POST['post'] ) ? absint( wp_unslash( $_POST['post'] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification
+		$page    = $post_id ? get_post( $post_id ) : null;
+
+		if ( '' === $show || ! $page || 'page' !== $page->post_type || 'publish' !== $page->post_status || ! has_shortcode( $page->post_content, 'p20link' ) ) {
+			wp_send_json_error( null, 400 );
+		}
+		if ( ! $this->has_credentials() ) {
+			wp_send_json_error( null, 400 );
+		}
+
+		$this->resolve_budgeted = true;
+		$release                = $this->resolve_release( $show, $episode );
+		if ( ! $release || ( '' !== $episode && $release['episode_missing'] ) ) {
+			wp_send_json_error( null, 404 );
+		}
+
+		$code = $this->link_mint( $show, $episode );
+		if ( '' === $code ) {
+			wp_send_json_error( null, 500 );
+		}
+
+		wp_send_json_success( array( 'url' => trailingslashit( get_permalink( $page ) ) . $code . '/' ) );
+	}
+
+	/* ------------------------------------------------------------------ *
 	 * Front end: shortcode
 	 * ------------------------------------------------------------------ */
 
@@ -1491,14 +1726,14 @@ class P20_Link_Resolver {
 		$from_url = false;
 		$show     = $atts['show'] ? $this->guard_show( sanitize_text_field( $atts['show'] ) ) : '';
 		if ( '' === $show ) {
-			$show     = $this->get_arg( 'show' );
+			$show     = $this->request_arg( 'show' );
 			$from_url = '' !== $show;
 		}
 		$episode = '';
 		if ( '' !== $show ) {
 			$episode = $atts['episode'] && ! $from_url
 				? $this->guard_episode( sanitize_text_field( $atts['episode'] ) )
-				: ( $from_url ? $this->get_arg( 'episode' ) : '' );
+				: ( $from_url ? $this->request_arg( 'episode' ) : '' );
 		}
 
 		if ( ! $this->has_credentials() ) {
@@ -1509,7 +1744,7 @@ class P20_Link_Resolver {
 		}
 
 		if ( '' === $show ) {
-			return $this->render_search_ui();
+			return $this->render_search_ui( $this->link_not_found ? __( "That link wasn't found. Search for the podcast below.", 'p20-link' ) : '' );
 		}
 
 		$release = $this->resolve_release( $show, $episode );
@@ -1536,12 +1771,20 @@ class P20_Link_Resolver {
 			);
 		}
 
+		// A short link shares itself; a ?show= request shares the long URL until the
+		// Share button swaps in a minted short one (data-post); a hardcoded
+		// [p20link show=...] placement shares the page.
 		$share_url = $from_url ? $this->page_url( $show, $episode ) : (string) get_permalink();
+		$mint_post = ( $from_url && null === $this->active_link ) ? (int) get_the_ID() : 0;
 
-		return $this->render_html( $links, $release, $this->resolve_show_header( $atts['header'] ), $show, $episode, $share_url );
+		return $this->render_html( $links, $release, $this->resolve_show_header( $atts['header'] ), $show, $episode, $share_url, $mint_post );
 	}
 
 	private function page_url( $show, $episode ) {
+		// A short link is its own canonical: og:url and Share agree on /{page}/{code}/.
+		if ( null !== $this->active_link ) {
+			return $this->active_link['url'];
+		}
 		$args = array( 'show' => $show );
 		if ( '' !== $episode ) {
 			$args['episode'] = $episode;
@@ -1562,7 +1805,7 @@ class P20_Link_Resolver {
 		return $default;
 	}
 
-	private function render_html( $links, $r, $show_header, $show, $episode, $share_url ) {
+	private function render_html( $links, $r, $show_header, $show, $episode, $share_url, $mint_post = 0 ) {
 		$has_ep     = $r['episode_wanted'] && ! $r['episode_missing'] && '' !== $r['episode_title'];
 		$title_line = $has_ep ? $r['episode_title'] : $r['show_title'];
 		$sub_line   = $has_ep ? $r['show_title'] : $r['author'];
@@ -1595,7 +1838,7 @@ class P20_Link_Resolver {
 
 			<?php if ( $share_url ) : ?>
 				<p class="p20link-share">
-					<button type="button" class="p20link-share-btn" data-url="<?php echo esc_url( $share_url ); ?>">
+					<button type="button" class="p20link-share-btn" data-url="<?php echo esc_url( $share_url ); ?>"<?php echo $mint_post ? ' data-post="' . esc_attr( (string) $mint_post ) . '"' : ''; ?>>
 						<span aria-hidden="true">🔗</span>
 						<span class="p20link-share-label"><?php esc_html_e( 'Share', 'p20-link' ); ?></span>
 					</button>
@@ -1685,7 +1928,7 @@ class P20_Link_Resolver {
 	 * a blank theme one (Telegram report, OUTSTANDING #11).
 	 */
 	public function og_buffer_start() {
-		if ( ! $this->wants_preview() || '' === $this->get_arg( 'show' ) ) {
+		if ( ! $this->wants_preview() || '' === $this->request_arg( 'show' ) ) {
 			return;
 		}
 		ob_start();
@@ -1723,12 +1966,12 @@ class P20_Link_Resolver {
 		if ( ! $this->wants_preview() ) {
 			return;
 		}
-		$show = $this->get_arg( 'show' );
+		$show = $this->request_arg( 'show' );
 		if ( '' === $show ) {
 			return;
 		}
 		$post    = get_post();
-		$episode = $this->get_arg( 'episode' );
+		$episode = $this->request_arg( 'episode' );
 
 		$this->resolve_budgeted = true;
 		$r                      = $this->resolve_release( $show, $episode ); // Never queues a refresh (refresh_allowed is render-only).
@@ -2186,12 +2429,14 @@ class P20_Link_Resolver {
 			'ajaxUrl'  => admin_url( 'admin-ajax.php' ),
 			'nonce'    => wp_create_nonce( 'p20link_search' ),
 			'logNonce' => wp_create_nonce( 'p20link_log' ),
+			'mintNonce' => wp_create_nonce( 'p20link_mint' ),
 			'perPage'  => 8,
 			'i18n'     => array(
 				'searching'   => __( 'Searching…', 'p20-link' ),
 				'noResults'   => __( 'No results found.', 'p20-link' ),
 				'error'       => __( 'Something went wrong - please try again.', 'p20-link' ),
 				'copied'      => __( 'Link copied!', 'p20-link' ),
+				'copyPrompt'  => __( 'Copy this link:', 'p20-link' ),
 				'prev'        => __( '‹ Previous', 'p20-link' ),
 				'next'        => __( 'Next ›', 'p20-link' ),
 				'page'        => __( 'Page', 'p20-link' ),
@@ -2283,16 +2528,52 @@ class P20_Link_Resolver {
 			}
 
 			ready(function () {
-				// Share buttons.
+				// Share buttons: ask the server for the short link (minted on first
+				// share), then share/copy it; any failure shares the long URL.
 				document.querySelectorAll('.p20link-share-btn').forEach(function (btn) {
 					btn.addEventListener('click', function () {
-						var url = btn.getAttribute('data-url');
+						var longUrl = btn.getAttribute('data-url');
 						var label = btn.querySelector('.p20link-share-label');
 						var old = label ? label.textContent : '';
 						function done() { if (label) { label.textContent = t.copied; setTimeout(function () { label.textContent = old; }, 1800); } }
-						if (navigator.clipboard && navigator.clipboard.writeText) {
-							navigator.clipboard.writeText(url).then(done, function () { window.prompt('', url); });
-						} else { window.prompt('', url); }
+						function copy(url) {
+							if (navigator.clipboard && navigator.clipboard.writeText) {
+								navigator.clipboard.writeText(url).then(done, function () { window.prompt(t.copyPrompt, url); });
+							} else { window.prompt(t.copyPrompt, url); }
+						}
+						function finish(url) {
+							if (navigator.share) {
+								navigator.share({ url: url }).catch(function (err) {
+									// A dismissed share sheet is not an error; anything else
+									// (e.g. the click's permission lapsing during the fetch) copies.
+									if (!err || 'AbortError' !== err.name) { copy(url); }
+								});
+								return;
+							}
+							copy(url);
+						}
+
+						var cached = btn.getAttribute('data-short');
+						if (cached) { finish(cached); return; }
+						var box = btn.closest('.p20link');
+						var post = btn.getAttribute('data-post');
+						if (!box || !post || !cfg.mintNonce) { finish(longUrl); return; }
+
+						var body = new FormData();
+						body.append('action', 'p20link_mint_link');
+						body.append('nonce', cfg.mintNonce);
+						body.append('show', box.getAttribute('data-show') || '');
+						body.append('episode', box.getAttribute('data-episode') || '');
+						body.append('post', post);
+						fetch(cfg.ajaxUrl, { method: 'POST', body: body, credentials: 'same-origin' })
+							.then(function (r) { return r.json(); })
+							.then(function (j) {
+								if (j && j.success && j.data && j.data.url) {
+									btn.setAttribute('data-short', j.data.url);
+									finish(j.data.url);
+								} else { finish(longUrl); }
+							})
+							.catch(function () { finish(longUrl); });
 					});
 				});
 

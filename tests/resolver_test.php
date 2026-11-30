@@ -50,7 +50,14 @@ function untrailingslashit( $s ) { return rtrim( (string) $s, '/' ); }
 function trailingslashit( $s ) { return rtrim( (string) $s, '/' ) . '/'; }
 function set_url_scheme( $u ) { return $u; }
 function wp_mkdir_p( $d ) { return is_dir( $d ) || mkdir( $d, 0777, true ); }
-function wp_rand( $a, $b ) { return $b; } // Never 1: card pruning stays out of the way.
+function wp_rand( $a, $b ) { return empty( $GLOBALS['rand_seq'] ) ? $b : array_shift( $GLOBALS['rand_seq'] ); } // Default never 1: card pruning stays out of the way.
+function add_filter() {}
+function is_admin() { return false; }
+function current_time() { return '2026-11-30 12:00:00'; }
+function get_the_ID() { return isset( $GLOBALS['fake_post']->ID ) ? $GLOBALS['fake_post']->ID : 0; }
+function absint( $n ) { return abs( (int) $n ); }
+function get_page_by_path( $path ) { return isset( $GLOBALS['pages'][ $path ] ) ? $GLOBALS['pages'][ $path ] : null; }
+function dbDelta( $sql ) { $GLOBALS['dbdelta_sql'][] = $sql; }
 function wp_upload_dir() {
 	$base = $GLOBALS['upload_base'];
 	return array( 'basedir' => $base, 'baseurl' => 'https://example.test/wp-content/uploads', 'error' => false );
@@ -124,8 +131,43 @@ function wp_remote_retrieve_body( $r ) { return $r['body']; }
 class FakeWpdb {
 	public $prefix = 'wp_';
 	public $rows   = array();
-	public function prepare( $sql, ...$args ) { return 'HASH:' . $args[0]; }
+	public $links  = array(); // code => row (short-links table)
+	public function get_charset_collate() { return ''; }
+	public function prepare( $sql, ...$args ) {
+		return false !== strpos( $sql, 'p20link_links' ) ? 'LINKS:' . json_encode( array( $sql, $args ) ) : 'HASH:' . $args[0];
+	}
+	public function get_var( $q ) {
+		list( $sql, $args ) = json_decode( substr( $q, 6 ), true );
+		foreach ( $this->links as $row ) {
+			if ( $row['lookup_hash'] === $args[0] ) {
+				return $row['code'];
+			}
+		}
+		return null;
+	}
+	public function query( $q ) {
+		list( $sql, $args ) = json_decode( substr( $q, 6 ), true );
+		if ( 0 === strpos( $sql, 'INSERT IGNORE' ) ) {
+			foreach ( $this->links as $row ) {
+				if ( $row['code'] === $args[0] || $row['lookup_hash'] === $args[1] ) {
+					return 0;
+				}
+			}
+			$this->links[ $args[0] ] = array( 'code' => $args[0], 'lookup_hash' => $args[1], 'show_ref' => $args[2], 'episode_guid' => $args[3], 'hits' => 0, 'last_hit_at' => null );
+			return 1;
+		}
+		if ( 0 === strpos( $sql, 'UPDATE' ) && isset( $this->links[ $args[1] ] ) ) {
+			$this->links[ $args[1] ]['hits']++;
+			$this->links[ $args[1] ]['last_hit_at'] = $args[0];
+			return 1;
+		}
+		return 0;
+	}
 	public function get_row( $q ) {
+		if ( 0 === strpos( $q, 'LINKS:' ) ) {
+			list( $sql, $args ) = json_decode( substr( $q, 6 ), true );
+			return isset( $this->links[ $args[0] ] ) ? (object) $this->links[ $args[0] ] : null;
+		}
 		$h = substr( $q, 5 );
 		// prepare() yields "HASH:<value>": lookup_hash rows are keyed by
 		// hash; a value starting with http means a fountain_url query
@@ -945,6 +987,149 @@ check( 'ajax app share link -> direct payload',
 	$r && $r->ok && isset( $r->payload['direct']['ref'] ) && '75075' === $r->payload['direct']['ref'] );
 $_POST = array();
 $GLOBALS['http_mock'] = array();
+
+// --- short share links (/{page}/{code}/) ---
+check( 'links: table created on load with a version option', 1 === (int) get_option( 'p20link_links_table_version' ) && 1 === count( array_filter( $GLOBALS['dbdelta_sql'], function ( $q ) { return false !== strpos( $q, 'p20link_links' ) && false !== strpos( $q, 'UNIQUE KEY code' ); } ) ) );
+
+$GLOBALS['opts']['permalink_structure'] = '/%postname%/';
+$page = (object) array( 'ID' => 7, 'post_type' => 'page', 'post_status' => 'publish', 'post_content' => '[p20link]' );
+$GLOBALS['fake_post'] = $page;
+$GLOBALS['pages']     = array( 'podlink' => $page );
+$GLOBALS['http_mock'] = array(
+	'/podcasts/byguid' => array( 'code' => 200, 'body' => $feed_json ),
+	'/episodes/byguid' => array( 'code' => 200, 'body' => $ep_json ),
+);
+foreach ( array_keys( $GLOBALS['transients'] ) as $tk ) { unset( $GLOBALS['transients'][ $tk ] ); }
+$GLOBALS['wpdb']->rows = array();
+
+function p20_mint( $o, $post ) {
+	$_POST = $post;
+	try {
+		$o->ajax_mint_link();
+	} catch ( P20_Json_Response $r ) {
+		return $r;
+	}
+	return null;
+}
+$base_post = array( 'nonce' => 'x', 'show' => 'abc-guid', 'episode' => '', 'post' => '7' );
+
+$GLOBALS['rand_seq'] = array( 0, 1, 2, 3, 4, 5 ); // -> "abcdef"
+$m = p20_mint( $o, $base_post );
+check( 'mint: success returns /{page}/{code}/', $m && $m->ok && 'https://example.test/podlink/abcdef/' === $m->payload['url'] );
+check( 'mint: stored once, lowercased show, hits 0', 1 === count( $GLOBALS['wpdb']->links ) && 'abc-guid' === $GLOBALS['wpdb']->links['abcdef']['show_ref'] );
+$m2 = p20_mint( $o, $base_post );
+check( 'mint: same link again returns the same code (no new row)', $m2->ok && 'https://example.test/podlink/abcdef/' === $m2->payload['url'] && 1 === count( $GLOBALS['wpdb']->links ) );
+$m3 = p20_mint( $o, array_merge( $base_post, array( 'show' => 'ABC-GUID' ) ) );
+check( 'mint: show guid case does not make a second code', $m3->ok && 1 === count( $GLOBALS['wpdb']->links ) );
+
+// A different link whose first random code clashes retries with another.
+$GLOBALS['rand_seq'] = array( 0, 1, 2, 3, 4, 5,  6, 7, 8, 9, 10, 11 ); // "abcdef" taken -> "ghjkmn"
+$m4 = p20_mint( $o, array_merge( $base_post, array( 'episode' => 'PC2084' ) ) );
+check( 'mint: code clash retries with a fresh code', $m4->ok && 'https://example.test/podlink/ghjkmn/' === $m4->payload['url'] && 2 === count( $GLOBALS['wpdb']->links ) );
+check( 'mint: code alphabet has no look-alikes', 0 === preg_match( '/[01oli]/', P20_Link_Resolver::LINK_ALPHABET ) && 31 === strlen( P20_Link_Resolver::LINK_ALPHABET ) );
+
+// Guards.
+$before = count( $GLOBALS['wpdb']->links );
+$GLOBALS['http_mock']['/episodes/byguid'] = array( 'code' => 200, 'body' => json_encode( array( 'status' => 'true', 'episode' => array() ) ) );
+foreach ( array_keys( $GLOBALS['transients'] ) as $tk ) { unset( $GLOBALS['transients'][ $tk ] ); }
+$GLOBALS['wpdb']->rows = array();
+$g = p20_mint( $o, array_merge( $base_post, array( 'episode' => 'NOPE' ) ) );
+check( 'mint: episode Podcast Index lacks -> error, nothing stored', $g && ! $g->ok && $before === count( $GLOBALS['wpdb']->links ) );
+$g = p20_mint( $o, array_merge( $base_post, array( 'show' => "bad'guid" ) ) );
+check( 'mint: junk show id -> 400', $g && ! $g->ok && 400 === $g->status );
+$g = p20_mint( $o, array_merge( $base_post, array( 'post' => '0' ) ) );
+check( 'mint: no page -> 400', $g && ! $g->ok && 400 === $g->status );
+$GLOBALS['fake_post'] = (object) array( 'ID' => 7, 'post_type' => 'page', 'post_status' => 'publish', 'post_content' => 'no shortcode' );
+$g = p20_mint( $o, $base_post );
+check( 'mint: page without the shortcode -> 400', $g && ! $g->ok && 400 === $g->status );
+$GLOBALS['fake_post'] = (object) array( 'ID' => 7, 'post_type' => 'post', 'post_status' => 'publish', 'post_content' => '[p20link]' );
+$g = p20_mint( $o, $base_post );
+check( 'mint: a post (not a page) -> 400', $g && ! $g->ok && 400 === $g->status );
+$GLOBALS['fake_post'] = (object) array( 'ID' => 7, 'post_type' => 'page', 'post_status' => 'draft', 'post_content' => '[p20link]' );
+$g = p20_mint( $o, $base_post );
+check( 'mint: unpublished page -> 400', $g && ! $g->ok && 400 === $g->status );
+$GLOBALS['fake_post'] = $page;
+$GLOBALS['opts']['permalink_structure'] = '';
+$g = p20_mint( $o, $base_post );
+check( 'mint: plain permalinks -> 400 (client keeps the long URL)', $g && ! $g->ok && 400 === $g->status );
+$GLOBALS['opts']['permalink_structure'] = '/%postname%/';
+foreach ( array_keys( $GLOBALS['transients'] ) as $tk ) { if ( 0 === strpos( $tk, 'p20l_rl_' ) ) { unset( $GLOBALS['transients'][ $tk ] ); } }
+for ( $i = 0; $i < P20_Link_Resolver::MINT_RATE_MAX; $i++ ) { call( $o, 'is_rate_limited', 'mint', P20_Link_Resolver::MINT_RATE_MAX, 60 ); }
+$g = p20_mint( $o, $base_post );
+check( 'mint: per-IP budget -> 429', $g && ! $g->ok && 429 === $g->status );
+foreach ( array_keys( $GLOBALS['transients'] ) as $tk ) { if ( 0 === strpos( $tk, 'p20l_rl_' ) ) { unset( $GLOBALS['transients'][ $tk ] ); } }
+
+// Routing: a known code becomes the parent page with its show/episode.
+function p20_wp( $request ) { return (object) array( 'request' => $request, 'query_vars' => array( 'pagename' => $request ) ); }
+function p20_fresh() { return new P20_Link_Resolver(); }
+
+$o2 = p20_fresh();
+$wp = p20_wp( 'podlink/abcdef' );
+$o2->maybe_resolve_short_link( $wp );
+check( 'route: known code -> parent page query', array( 'page_id' => 7 ) === $wp->query_vars );
+check( 'route: show/episode come from the code', 'abc-guid' === call( $o2, 'request_arg', 'show' ) && '' === call( $o2, 'request_arg', 'episode' ) );
+check( 'route: hit counted', 1 === $GLOBALS['wpdb']->links['abcdef']['hits'] );
+check( 'route: page_url (og:url / share) is the short URL', 'https://example.test/podlink/abcdef/' === call( $o2, 'page_url', 'abc-guid', '' ) );
+check( 'route: redirect_canonical suppressed for a short link', false === $o2->keep_short_link_url( 'https://example.test/podlink/' ) );
+check( 'route: a known link is indexable', array( 'index' => true ) === $o2->robots_for_unknown_link( array( 'index' => true ) ) );
+
+$o3 = p20_fresh();
+$wp = p20_wp( 'podlink/ghjkmn' );
+$o3->maybe_resolve_short_link( $wp );
+check( 'route: episode link carries the episode guid', 'PC2084' === call( $o3, 'request_arg', 'episode' ) );
+
+$o4 = p20_fresh();
+$wp = p20_wp( 'podlink/zzzzzz' );
+$o4->maybe_resolve_short_link( $wp );
+check( 'route: unknown code still becomes the parent page (no 404)', array( 'page_id' => 7 ) === $wp->query_vars );
+check( 'route: unknown code has no show', '' === call( $o4, 'request_arg', 'show' ) );
+check( 'route: unknown code -> noindex,follow', ( $rb = $o4->robots_for_unknown_link( array( 'index' => true, 'max-image-preview' => 'large' ) ) ) && ! empty( $rb['noindex'] ) && ! isset( $rb['index'] ) );
+check( 'route: unknown code -> redirect_canonical suppressed', false === $o4->keep_short_link_url( 'x' ) );
+$GLOBALS['fake_post']    = $page;
+$GLOBALS['opts']['p20link_api_key'] = 'KEY';
+$html = $o4->render( array() );
+check( 'route: unknown code shows the search UI with a not-found notice', false !== strpos( $html, 'p20link-search' ) && false !== strpos( $html, 'That link wasn&#039;t found' ) );
+
+// Things that must NOT be touched.
+foreach ( array(
+	'podlink'          => 'no slash: not a code path',
+	'podlink/hello'    => 'not code-shaped (5 letters)',
+	'podlink/ABCDEF'   => 'uppercase is not in the alphabet',
+	'podlink/abcdeo'   => 'o is not in the alphabet',
+	'podlink/abcdefg'  => '7 chars',
+	'other/abcdef'     => 'parent page lacks the shortcode / does not exist',
+) as $req => $why ) {
+	$ox = p20_fresh();
+	$wp = p20_wp( $req );
+	$ox->maybe_resolve_short_link( $wp );
+	check( "route: untouched - $why", array( 'pagename' => $req ) === $wp->query_vars && 'x' === $ox->keep_short_link_url( 'x' ) );
+}
+$GLOBALS['pages']['podlink/abcdef'] = (object) array( 'ID' => 9 ); // a real child page wins
+$ox = p20_fresh();
+$wp = p20_wp( 'podlink/abcdef' );
+$ox->maybe_resolve_short_link( $wp );
+check( 'route: a real child page with that slug wins', array( 'pagename' => 'podlink/abcdef' ) === $wp->query_vars );
+unset( $GLOBALS['pages']['podlink/abcdef'] );
+$GLOBALS['pages']['unpub'] = (object) array( 'ID' => 8, 'post_status' => 'draft', 'post_content' => '[p20link]' );
+$ox = p20_fresh();
+$wp = p20_wp( 'unpub/abcdef' );
+$ox->maybe_resolve_short_link( $wp );
+check( 'route: unpublished parent is untouched', array( 'pagename' => 'unpub/abcdef' ) === $wp->query_vars );
+
+// Share button markup: ?show= request mints (data-post); short link and hardcoded placements do not.
+$_GET['show'] = 'abc-guid';
+$h = $o->render( array() );
+check( 'share: ?show= page carries data-post for minting', false !== strpos( $h, 'data-post="7"' ) );
+unset( $_GET['show'] );
+$h = $o2->render( array() );
+check( 'share: short-link page shares the short URL, no minting', false !== strpos( $h, 'data-url="https://example.test/podlink/abcdef/"' ) && false === strpos( $h, 'data-post=' ) );
+$h = $o->render( array( 'show' => 'abc-guid' ) );
+check( 'share: hardcoded placement has no minting', false === strpos( $h, 'data-post=' ) );
+// Legacy ?show= links keep working with the long URL as the fallback.
+$_GET['show'] = 'abc-guid';
+$h = $o->render( array() );
+check( 'share: legacy ?show= link still renders with the long URL fallback', false !== strpos( $h, 'data-url="https://example.test/podlink/?show=abc-guid"' ) );
+unset( $_GET['show'], $GLOBALS['fake_post'], $GLOBALS['pages'], $_POST );
 
 echo "\n$pass passed, $fail failed\n";
 exit( $fail ? 1 : 0 );
