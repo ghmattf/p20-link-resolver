@@ -55,7 +55,7 @@ Fountain's public URLs use **opaque Fountain ids**, not Podcast Index ids - the 
 - Per-app controls: enable, order, icon URL (with a live preview of the icon the buttons will use), icon background; optional random order
 - Cache table with stale-while-revalidate refresh (default 12 h, configurable), plus short negative caching for misses and a 30-day derived Fountain URL per row
 - Usage log (search picks and app launches - titles only, never raw ids) with View Log, Reports and Cache admin tabs
-- Open Graph / Twitter Card previews on link pages
+- Open Graph / Twitter Card previews on link pages: the title is the show or episode title alone, the description reads "{episode} from {show}. Listen with your favorite podcast app." (or "{show} by {author}. ..."), and the image is a composed 1200x630 card (artwork on the left, title and show name on the right, plus a square variant) drawn on your server with PHP's GD/FreeType and saved under `wp-content/uploads/p20-link-resolver/cards/`. Titles with characters outside Latin letters and common punctuation, or a server without GD/FreeType, fall back to the plain artwork. Switch it off under Settings > Preview image
 - Per-IP rate limits on search, logging and visitor-driven upstream lookups
 
 ## Development

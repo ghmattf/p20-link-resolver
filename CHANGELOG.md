@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.0] - 2026-11-30
+
+- Link previews, ported from the music plugin (Pro 1.20.38 and 1.20.39). Open Graph / Twitter text: the title is now the episode (or show) title alone - the show moves into the description, which reads "{episode} from {show}. Listen with your favorite podcast app." or "{show} by {author}. Listen with your favorite podcast app." (pieces Podcast Index doesn't supply are dropped, not left as gaps). `og:image:alt` / `twitter:image:alt` ("Artwork for ...") are added.
+- Composed preview card: the preview image is now a 1200x630 JPEG (artwork left, title / "from {show}" or author / call to action / page address right, no black bars) with a 1200x1200 square variant as a second `og:image`, and `og:image:width` / `height` / `type` are declared so scrapers don't have to download the image to size it. Drawn once per link with PHP GD + FreeType from an embedded Inter font subset (SIL OFL 1.1, licence text in the file), cached under `uploads/p20-link-resolver/cards/` by a hash of everything on the card, pruned after 90 days, budgeted at 12 new cards per IP per minute with a one-hour failure memory. Titles with characters the font lacks (Cyrillic, CJK, ...), a missing GD/FreeType, a failed artwork download or the new Settings > Preview image = "Plain artwork only" fall back to the plain artwork as before.
+- Not live-tested: the cards were rendered and the tags checked offline against stubs only; check a shared link in your preview debuggers after deploying.
+
 ## [0.1.15] - 2026-11-20
 
 - New target app: Breez (Lightning wallet with a podcast player). Show links are `breez.link/p?feedURL={feed URL}` and episode links add `&episodeID={episode guid}` (platform-links guide), both built from the feed URL stored on the cache row - so a row cached before the `feed_url` column was added picks Breez up on its next background refresh, and a show with no feed URL gets no Breez button. The URL pattern is documented-only for now: `breez.link` returns its marketing shell for a bogus feed URL too, so a correct target can't be confirmed from here. Its icon defaults to the PNG Breez's own page points at, because `breez.link/favicon.ico` is HTML.
