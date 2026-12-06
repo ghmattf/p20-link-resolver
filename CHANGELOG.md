@@ -7,6 +7,7 @@
 - **The panel prints the description through a prose-only HTML allowlist** (`DETAILS_ALLOWED_HTML`: paragraphs, line breaks, emphasis, lists, blockquote/cite and links carrying `href` only - no global attributes). `wp_kses_post()` would have been the lazy choice, but core runs `_wp_add_global_attributes()` over every allowed tag, so `class`, `id`, `style`, `data-*` and `aria-*` would survive on `<span>`, `<div>` and `<a>` - and the panel renders above the app list, so third-party RSS HTML could inject an element matching this plugin's own first-match selectors (`.p20link-share-btn`, the launch logger). Not a script-injection fix: kses already blocks event handlers and bad URL protocols; this closes the DOM-clobbering/integrity hole.
 - **The caret is a drawn chevron, not a text glyph**, sitting in the same 1.25em icon slot Share gives its link emoji, stroked in that emoji's light blue-grey tone (`#6f8fb8`), and rotated 180° off `aria-expanded` in CSS - the toggle script never touches it, so caret, label and panel can never disagree.
 - New `description` column on `{prefix}p20link_cache` (`TABLE_VERSION` 4). Rows cached before the upgrade pick theirs up on their next background refresh (12 h default); until then a pre-upgrade row simply renders no toggle.
+- Not browser-tested: the toggle, panel and caret were exercised offline against the harness (including a hostile-description panel and a pre-upgrade row); the rendered layout itself has not been clicked through in a browser yet.
 
 ## [0.3.0] - 2026-11-30
 
