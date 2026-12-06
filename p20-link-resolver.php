@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Podcast 2.0 Link Resolver
  * Description: pod.link-style smart links for podcasts, limited to Podcasting 2.0 apps (Fountain, CurioCaster, Podverse, Podfriend, BoostMeBuddy, Castamatic, TrueFans, Podcast Index, Podcast Guru). Link to a show or a single episode by its podcast:guid / episode guid; metadata comes from the Podcast Index API. Shortcode: [p20link].
- * Version: 0.3.0
+ * Version: 0.4.0
  * Requires at least: 5.3
  * Requires PHP: 7.4
  * Author: Matt Finlay
@@ -49,13 +49,48 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class P20_Link_Resolver {
 
-	const VERSION             = '0.3.0';
+	const VERSION             = '0.4.0';
 	const PI_API              = 'https://api.podcastindex.org/api/1.0';
 	const REFRESH_DEFAULT     = 12;       // Hours between background refreshes.
 	const FAIL_TTL            = HOUR_IN_SECONDS;
 	const SOFT_FAIL_TTL       = 30;
 	const NEG_SCHEMA          = 1;        // Bump to invalidate remembered misses.
-	const TABLE_VERSION       = 3;        // Bump when a CREATE TABLE changes (3: +feed_url).
+	const TABLE_VERSION       = 4;        // Bump when a CREATE TABLE changes (4: +description, 3: +feed_url).
+
+	/**
+	 * The HTML the "Show details" panel may print for a show's or episode's
+	 * description (ported from v4v-musiclink-pro, security review 2026-12-06
+	 * O31: Podcast Index descriptions are third-party RSS HTML).
+	 *
+	 * wp_kses_post() would have been the lazy choice, but kses runs every
+	 * entry in $allowedposttags through _wp_add_global_attributes(), which
+	 * adds class, id, style, data-*, aria-*, role, hidden and title to
+	 * every allowed element - and the panel prints above the app list, so
+	 * an injected <span class="p20link-share-btn"> could have won this
+	 * plugin's own document-level JS lookups. Descriptions are plain RSS
+	 * text in practice, so prose tags with NO global attributes are enough;
+	 * the inline JS scopes its launch-logging selector to the app list as
+	 * the second layer.
+	 */
+	const DETAILS_ALLOWED_HTML = array(
+		'p'          => array(),
+		'br'         => array(),
+		'b'          => array(),
+		'strong'     => array(),
+		'i'          => array(),
+		'em'         => array(),
+		'u'          => array(),
+		's'          => array(),
+		'small'      => array(),
+		'sub'        => array(),
+		'sup'        => array(),
+		'ul'         => array(),
+		'ol'         => array(),
+		'li'         => array(),
+		'blockquote' => array(),
+		'cite'       => array(),
+		'a'          => array( 'href' => true ),
+	);
 	const FOUNTAIN_FAIL_TTL   = 30 * MINUTE_IN_SECONDS; // Fountain definitive misses (shorter than neg_ttl()'s hour).
 	const DERIVED_URL_TTL     = 30 * DAY_IN_SECONDS;    // Fountain URL cached on the row before re-deriving.
 	const SEARCH_MAX          = 40;
@@ -240,6 +275,7 @@ class P20_Link_Resolver {
 			pi_episode_id bigint(20) unsigned NOT NULL DEFAULT 0,
 			episode_title text NOT NULL,
 			episode_image text NOT NULL,
+			description text NOT NULL,
 			fountain_url varchar(512) NOT NULL DEFAULT '',
 			fountain_date datetime NOT NULL DEFAULT '1970-01-01 00:00:00',
 			updated_at datetime NOT NULL,
@@ -289,6 +325,9 @@ class P20_Link_Resolver {
 		$prev   = $this->cache_get_row( $hash );
 		$f_url  = ( $prev && isset( $prev->fountain_url ) ) ? (string) $prev->fountain_url : '';
 		$f_date = ( $prev && isset( $prev->fountain_date ) && '' !== $prev->fountain_date ) ? (string) $prev->fountain_date : '1970-01-01 00:00:00';
+		// A show row carries the show's blurb, an episode row the episode's
+		// (the "Show details" panel prints whichever one this row holds).
+		$desc   = isset( $d['description'] ) ? (string) $d['description'] : '';
 		$wpdb->replace(
 			$this->cache_table(),
 			array(
@@ -305,11 +344,12 @@ class P20_Link_Resolver {
 				'pi_episode_id' => (int) $d['pi_episode_id'],
 				'episode_title' => (string) $d['episode_title'],
 				'episode_image' => (string) $d['episode_image'],
+				'description'   => $desc,
 				'fountain_url'  => $f_url,
 				'fountain_date' => $f_date,
 				'updated_at'    => gmdate( 'Y-m-d H:i:s' ),
 			),
-			array( '%s', '%s', '%s', '%d', '%s', '%d', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s' )
+			array( '%s', '%s', '%s', '%d', '%s', '%d', '%s', '%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%s' )
 		);
 		unset( $this->row_memo[ $hash ] );
 	}
@@ -441,6 +481,10 @@ class P20_Link_Resolver {
 			'show_title'    => isset( $feed['title'] ) ? (string) $feed['title'] : '',
 			'author'        => ! empty( $feed['author'] ) ? (string) $feed['author'] : ( isset( $feed['ownerName'] ) ? (string) $feed['ownerName'] : '' ),
 			'image'         => (string) $image,
+			// The feed's own blurb (RSS description) - what the "Show
+			// details" toggle expands. Plain text more often than not, but
+			// sometimes markup - never printed raw, see render_html().
+			'description'   => isset( $feed['description'] ) ? (string) $feed['description'] : '',
 			'pi_episode_id' => 0,
 			'episode_title' => '',
 			'episode_image' => '',
@@ -460,6 +504,11 @@ class P20_Link_Resolver {
 			'pi_episode_id' => (int) $ep['id'],
 			'episode_title' => isset( $ep['title'] ) ? (string) $ep['title'] : '',
 			'episode_image' => isset( $ep['image'] ) ? (string) $ep['image'] : '',
+			// The item's own blurb: an episode page shows this, not the
+			// feed's. An episode without one overwrites the feed's blurb
+			// with '' on the merge in resolve_release(), so its page shows
+			// no toggle at all - the music plugin behaves the same way.
+			'description'   => isset( $ep['description'] ) ? (string) $ep['description'] : '',
 		);
 	}
 
@@ -1114,6 +1163,7 @@ class P20_Link_Resolver {
 			'pi_episode_id'   => (int) $row->pi_episode_id,
 			'episode_title'   => $row->episode_title,
 			'episode_image'   => $row->episode_image,
+			'description'     => isset( $row->description ) ? (string) $row->description : '',
 			'episode_wanted'  => '' !== $episode,
 			'episode_missing' => false,
 		);
@@ -1133,6 +1183,7 @@ class P20_Link_Resolver {
 			'pi_episode_id'   => (int) $d['pi_episode_id'],
 			'episode_title'   => $d['episode_title'],
 			'episode_image'   => $d['episode_image'],
+			'description'     => isset( $d['description'] ) ? (string) $d['description'] : '',
 			'episode_wanted'  => '' !== $episode,
 			'episode_missing' => $missing,
 		);
@@ -1147,6 +1198,9 @@ class P20_Link_Resolver {
 			'show_title'    => $row->show_title,
 			'author'        => $row->author,
 			'image'         => $row->image_url,
+			// The show row's blurb: the seed value of $data that the
+			// episode fetch merges over in resolve_release().
+			'description'   => isset( $row->description ) ? (string) $row->description : '',
 			'pi_episode_id' => 0,
 			'episode_title' => '',
 			'episode_image' => '',
@@ -1836,13 +1890,42 @@ class P20_Link_Resolver {
 				<p class="p20link-notice"><?php esc_html_e( 'That episode is not in the Podcast Index yet, so these links open the show instead.', 'p20-link' ); ?></p>
 			<?php endif; ?>
 
-			<?php if ( $share_url ) : ?>
+			<?php
+			// The show's (or episode's) own description, hidden behind the
+			// toggle button that sits beside Share. No description means no
+			// button and no panel at all - there would be nothing to reveal.
+			$details_text = isset( $r['description'] ) ? trim( (string) $r['description'] ) : '';
+			$has_details  = '' !== $details_text;
+			$details_id   = 'p20link-details-' . substr( md5( $show . '|' . $episode ), 0, 8 );
+			?>
+			<?php if ( $share_url || $has_details ) : ?>
 				<p class="p20link-share">
-					<button type="button" class="p20link-share-btn" data-url="<?php echo esc_url( $share_url ); ?>"<?php echo $mint_post ? ' data-post="' . esc_attr( (string) $mint_post ) . '"' : ''; ?>>
-						<span aria-hidden="true">🔗</span>
-						<span class="p20link-share-label"><?php esc_html_e( 'Share', 'p20-link' ); ?></span>
-					</button>
+					<?php if ( $share_url ) : ?>
+						<button type="button" class="p20link-share-btn" data-url="<?php echo esc_url( $share_url ); ?>"<?php echo $mint_post ? ' data-post="' . esc_attr( (string) $mint_post ) . '"' : ''; ?>>
+							<span aria-hidden="true">🔗</span>
+							<span class="p20link-share-label"><?php esc_html_e( 'Share', 'p20-link' ); ?></span>
+						</button>
+					<?php endif; ?>
+					<?php if ( $has_details ) : ?>
+						<button
+							type="button"
+							class="p20link-details-btn"
+							aria-expanded="false"
+							aria-controls="<?php echo esc_attr( $details_id ); ?>"
+							data-show="<?php esc_attr_e( 'Show details', 'p20-link' ); ?>"
+							data-hide="<?php esc_attr_e( 'Hide details', 'p20-link' ); ?>"
+						>
+							<span class="p20link-details-label"><?php esc_html_e( 'Show details', 'p20-link' ); ?></span>
+							<span class="p20link-details-arrow" aria-hidden="true"><svg viewBox="0 0 12 8" focusable="false"><path d="M1 1.5 L6 6.5 L11 1.5" /></svg></span>
+						</button>
+					<?php endif; ?>
 				</p>
+			<?php endif; ?>
+
+			<?php if ( $has_details ) : ?>
+				<div class="p20link-details" id="<?php echo esc_attr( $details_id ); ?>" hidden>
+					<?php echo wp_kses( wpautop( $details_text ), self::DETAILS_ALLOWED_HTML ); ?>
+				</div>
 			<?php endif; ?>
 
 			<p class="p20link-heading"><?php echo esc_html( $heading ); ?></p>
@@ -2459,9 +2542,51 @@ class P20_Link_Resolver {
 			.p20link-sub { font-weight: 600; font-size: 1.05em; margin: 0; }
 			.p20link-art { width: 200px; height: 200px; object-fit: cover; border-radius: 8px; flex: 0 0 200px; order: 2; }
 			.p20link-notice { margin: 0 0 1em; padding: 0.6em 0.9em; border-left: 4px solid #dba617; background: #fcf9e8; }
-			.p20link-share { margin: 0 0 1.1em; }
-			.p20link-share-btn { display: inline-flex; align-items: center; gap: 0.4em; padding: 0.5em 0.9em; border: 1px solid #ddd; border-radius: 6px; background: #fafafa; cursor: pointer; font-size: 0.95em; }
-			.p20link-share-btn:hover { background-color: #f0f0f0; }
+			.p20link-share { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5em; margin: 0 0 1.1em; }
+			.p20link-share-btn,
+			.p20link-details-btn { display: inline-flex; align-items: center; gap: 0.4em; padding: 0.5em 0.9em; border: 1px solid #ddd; border-radius: 6px; background: #fafafa; cursor: pointer; font-size: 0.95em; }
+			.p20link-share-btn:hover,
+			.p20link-details-btn:hover { background-color: #f0f0f0; }
+			/* The caret sits in the icon slot the Share button gives its
+			   link glyph: a drawn chevron in a 1.25em box (the optical
+			   size of that emoji) rather than a 0.8em text character. It
+			   is stroked in a light blue-grey instead of the near-black
+			   text colour of the button, so it reads as light as the
+			   chain-link emoji to its left; that glyph takes its colour
+			   from the emoji font of each visitor, which CSS cannot
+			   read, so this is the matching CSS tone rather than a
+			   sample of it. It points down while collapsed and is
+			   rotated 180deg to point up while expanded - driven off
+			   aria-expanded in CSS, so the arrow can never desync from
+			   the label. */
+			.p20link-details-arrow {
+				display: inline-flex; align-items: center; justify-content: center;
+				width: 1.25em; height: 1.25em; line-height: 1;
+				transition: transform 0.15s ease-out;
+			}
+			.p20link-details-arrow svg { display: block; width: 100%; height: 100%; }
+			.p20link-details-arrow path {
+				fill: none; stroke: #6f8fb8; stroke-width: 2;
+				stroke-linecap: round; stroke-linejoin: round;
+			}
+			.p20link-details-btn[aria-expanded="true"] .p20link-details-arrow {
+				transform: rotate(180deg);
+			}
+			/* The toggle sits at the right edge of the card, directly
+			   under the artwork (the right-hand element of the header
+			   row); Share stays where it was, on the left. */
+			.p20link-details-btn { margin-left: auto; }
+			/* Pulled up under the bottom margin of the Share row, so the
+			   two sit close together and the heading below keeps its
+			   spacing whether or not a description is showing. */
+			.p20link-details {
+				margin: -0.7em 0 1.1em; padding: 0.75em 0.9em;
+				background: #fafafa; border: 1px solid #eee; border-radius: 6px;
+				font-size: 0.95em; line-height: 1.55;
+			}
+			.p20link-details[hidden] { display: none; }
+			.p20link-details p { margin: 0 0 0.6em; }
+			.p20link-details p:last-child { margin-bottom: 0; }
 			.p20link-heading { font-weight: 600; margin-bottom: 0.75em; }
 			.p20link-list, .p20link-results { list-style: none; margin: 0; padding: 0; }
 			.p20link-item { margin-bottom: 0.5em; }
@@ -2574,6 +2699,29 @@ class P20_Link_Resolver {
 								} else { finish(longUrl); }
 							})
 							.catch(function () { finish(longUrl); });
+					});
+				});
+
+				// Details toggle: shows/hides the show's or episode's
+				// description panel that sits above the app list, and flips
+				// its own label (Show details <-> Hide details) and caret
+				// (down <-> up) to match. The panel is rendered hidden;
+				// aria-expanded tracks the state for screen readers.
+				document.querySelectorAll('.p20link-details-btn').forEach(function (btn) {
+					btn.addEventListener('click', function () {
+						var panel = document.getElementById(btn.getAttribute('aria-controls'));
+						if (!panel) { return; }
+
+						var open = !panel.hasAttribute('hidden');
+						if (open) { panel.setAttribute('hidden', ''); } else { panel.removeAttribute('hidden'); }
+						btn.setAttribute('aria-expanded', open ? 'false' : 'true');
+
+						var label = btn.querySelector('.p20link-details-label');
+						if (label) { label.textContent = open ? btn.getAttribute('data-show') : btn.getAttribute('data-hide'); }
+
+						// The caret needs no script here: aria-expanded (set
+						// above) is what rotates the chevron in CSS, so it
+						// always matches the label and the panel state.
 					});
 				});
 
