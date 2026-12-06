@@ -37,6 +37,34 @@ function esc_html__( $s ) { return $s; }
 function esc_attr__( $s ) { return $s; }
 function esc_html_e( $s ) { echo $s; }
 function esc_attr_e( $s ) { echo $s; }
+// Mini-kses stand-in for the "Show details" panel: records the allowlist
+// the plugin passed, drops any tag that is not in it (attributes and all),
+// and drops attributes the allowlist does not name. That is the contract
+// with core's wp_kses() the panel tests pin - core itself adds class/id/
+// style to $allowedposttags, our own allowlist must not. A call with no
+// allowlist stays the identity it used to be.
+$GLOBALS['p20_last_kses_allowed'] = null;
+function wp_kses( $s, $a = '' ) {
+	$GLOBALS['p20_last_kses_allowed'] = $a;
+	if ( ! is_array( $a ) || ! $a ) { return $s; }
+	return preg_replace_callback( '/<\/?([a-zA-Z0-9]+)((?:\s+[^<>]*?)?)\/?>/', function ( $m ) use ( $a ) {
+		$tag = strtolower( $m[1] );
+		if ( ! isset( $a[ $tag ] ) ) { return ''; }          // whole tag + its attributes
+		if ( '/' === substr( $m[0], 1, 1 ) ) { return '</' . $tag . '>'; }
+		$attrs = '';
+		if ( is_array( $a[ $tag ] ) && $a[ $tag ] ) {
+			preg_match_all( '/([a-zA-Z-]+)\s*=\s*"([^"]*)"/', $m[2], $found, PREG_SET_ORDER );
+			foreach ( $found as $pair ) {
+				$name = strtolower( $pair[1] );
+				if ( ! empty( $a[ $tag ][ $name ] ) ) {
+					$attrs .= ' ' . $name . '="' . $pair[2] . '"';
+				}
+			}
+		}
+		return '<' . $tag . $attrs . '>';
+	}, $s );
+}
+function wpautop( $s, $br = true ) { return $s; }
 function get_permalink() { return 'https://example.test/podlink/'; }
 function sanitize_hex_color( $c ) { return preg_match( '/^#([0-9a-fA-F]{3}){1,2}$/', $c ) ? $c : ''; }
 function is_wp_error( $r ) { return $r instanceof WP_Error; }
@@ -476,9 +504,9 @@ $GLOBALS['http_log'] = array(); // Fountain lookups above already logged.
 $feed_json = json_encode( array( 'status' => 'true', 'feed' => array(
 	'id' => 920666, 'podcastGuid' => 'abc-guid', 'title' => 'Podcasting 2.0', 'author' => 'Adam',
 	'image' => 'https://img/i.jpg', 'artwork' => 'https://img/art.jpg', 'itunesId' => 1554567890,
-	'url' => 'https://feeds.podcastindex.org/pc20.xml',
+	'url' => 'https://feeds.podcastindex.org/pc20.xml', 'description' => 'Show blurb from the feed.',
 ) ) );
-$ep_json = json_encode( array( 'status' => 'true', 'episode' => array( 'id' => 555, 'title' => 'Ep 1', 'guid' => 'PC2084', 'image' => 'https://img/ep.jpg' ) ) );
+$ep_json = json_encode( array( 'status' => 'true', 'episode' => array( 'id' => 555, 'title' => 'Ep 1', 'guid' => 'PC2084', 'image' => 'https://img/ep.jpg', 'description' => 'Ep blurb from the feed.' ) ) );
 $GLOBALS['http_mock'] = array(
 	'/podcasts/byguid'    => array( 'code' => 200, 'body' => $feed_json ),
 	'/episodes/byguid'    => array( 'code' => 200, 'body' => $ep_json ),
@@ -487,6 +515,7 @@ $GLOBALS['http_mock'] = array(
 $r = call( $o, 'resolve_release', 'abc-guid', '' );
 check( 'resolve show: title/feed/apple', 'Podcasting 2.0' === $r['show_title'] && 920666 === $r['feed_id'] && 1554567890 === $r['itunes_id'] );
 check( 'resolve show: prefers artwork', 'https://img/art.jpg' === $r['image'] );
+check( 'resolve show: feed description carried', 'Show blurb from the feed.' === $r['description'] );
 check( 'resolve show: used byguid with auth', count( $GLOBALS['http_log'] ) === 1 && false !== strpos( $GLOBALS['http_log'][0][0], '/podcasts/byguid?guid=abc-guid' ) && ! empty( $GLOBALS['http_log'][0][1]['headers']['Authorization'] ) );
 check( 'resolve show: redirection disabled', 0 === $GLOBALS['http_log'][0][1]['redirection'] );
 
@@ -496,9 +525,24 @@ check( 'second show resolve served from cache (no HTTP)', count( $GLOBALS['http_
 check( 'resolve show: feed_url carried fetch and cache-row paths',
 	'https://feeds.podcastindex.org/pc20.xml' === $r['feed_url']
 	&& 'https://feeds.podcastindex.org/pc20.xml' === $r2['feed_url'] );
+check( 'resolve show: description survives the cache row', 'Show blurb from the feed.' === $r2['description'] );
 
 $r3 = call( $o, 'resolve_release', 'abc-guid', 'PC2084' );
 check( 'resolve episode: ids', 555 === $r3['pi_episode_id'] && 'Ep 1' === $r3['episode_title'] && ! $r3['episode_missing'] );
+check( 'resolve episode: episode description wins over the feed blurb', 'Ep blurb from the feed.' === $r3['description'] );
+
+// Rows written before the description column (TABLE_VERSION 4) carry no
+// value for it: they resolve to "no description", not to a notice.
+$pre      = md5( 'pre-upgrade|' );
+$wpdb->rows[ $pre ] = array(
+	'lookup_hash' => $pre, 'show_ref' => 'pre-upgrade', 'episode_guid' => '',
+	'feed_id' => 1, 'podcast_guid' => '', 'itunes_id' => 0, 'feed_url' => '',
+	'show_title' => 'Old row', 'author' => '', 'image_url' => '',
+	'pi_episode_id' => 0, 'episode_title' => '', 'episode_image' => '',
+	'updated_at' => gmdate( 'Y-m-d H:i:s' ),
+);
+$r_old = call( $o, 'resolve_release', 'pre-upgrade', '' );
+check( 'pre-description row resolves with an empty description', $r_old && 'Old row' === $r_old['show_title'] && '' === $r_old['description'] );
 check( 'resolve episode reused cached show (only 1 new call)', count( $GLOBALS['http_log'] ) === $before + 1 );
 check( 'episode call passes feedid', false !== strpos( end( $GLOBALS['http_log'] )[0], 'feedid=920666' ) );
 
@@ -545,6 +589,76 @@ $nh = call( $o, 'render_html', array(
 check( 'render: discover fallback note', false !== strpos( $nh, '(opens Fountain)' ) );
 check( 'render: no share/url param leak of API secret', false === strpos( $html, 'SECRET' ) );
 check( 'render: PodcastLink promo above footer', false !== strpos( $html, 'Share a show with' ) && false !== strpos( $html, 'href="https://phafe.com/podcastlink"' ) && strpos( $html, 'phafe.com/podcastlink' ) < strpos( $html, 'Powered by' ) );
+
+// --- "Show details" toggle (the show's / episode's description) ---
+// Same layout as the music plugin: the toggle sits directly after Share,
+// the hidden panel above the "Listen to this episode:" heading.
+$share_at  = strpos( $html, 'p20link-share-btn' );
+$toggle_at = strpos( $html, 'p20link-details-btn' );
+check( 'details: Share button still renders', false !== $share_at );
+// Between the Share button's class attribute and the toggle's own class
+// attribute there is exactly one close tag (the Share button's) and one
+// open tag (the toggle's): nothing else comes first.
+$between = ( false !== $toggle_at && false !== $share_at ) ? substr( $html, $share_at, $toggle_at - $share_at ) : '';
+check( 'details: toggle sits directly after Share', false !== $toggle_at && 1 === substr_count( $between, '<button' ) && 1 === substr_count( $between, '</button>' ), $toggle_at ? substr( $between, 0, 200 ) : 'toggle missing' );
+check( 'details: starts collapsed with both labels', false !== strpos( $html, 'class="p20link-details-label">Show details</span>' ) && false !== strpos( $html, 'aria-expanded="false"' ) && false !== strpos( $html, 'data-show="Show details"' ) && false !== strpos( $html, 'data-hide="Hide details"' ) );
+// The caret comes AFTER the label, inside the button, hidden from screen
+// readers: a DRAWN chevron in the Share icon's slot, not a text glyph.
+check( 'details: caret follows the label as a drawn chevron', (bool) preg_match( '/p20link-details-label">Show details<\/span>\s*<span class="p20link-details-arrow" aria-hidden="true"><svg viewBox="0 0 12 8" focusable="false"><path d="M1 1\.5 L6 6\.5 L11 1\.5" \/><\/svg><\/span>/', $html ) );
+preg_match( '/aria-controls="([^"]+)"/', $html, $dm );
+$panel_at  = ! empty( $dm[1] ) ? strpos( $html, 'id="' . $dm[1] . '"' ) : false;
+$heading_at = strpos( $html, 'p20link-heading' );
+check( 'details: panel is hidden until toggled', false !== $panel_at && false !== strpos( substr( $html, $panel_at, 80 ), 'hidden' ), 'panel not hidden' );
+check( 'details: panel sits above the Listen heading', false !== $panel_at && false !== $heading_at && $panel_at < $heading_at );
+check( 'details: panel carries the episode description', false !== strpos( $html, 'Ep blurb from the feed.' ) );
+
+// The caret is owned by CSS, not by the toggle script: sized like the
+// Share glyph and rotated 180deg off aria-expanded, so it can never
+// desync from the label or the panel.
+$css = call( $o, 'inline_css' );
+$js  = call( $o, 'inline_js' );
+check( 'details: caret rotates off aria-expanded in CSS', false !== strpos( $css, '.p20link-details-btn[aria-expanded="true"] .p20link-details-arrow' ) && false !== strpos( $css, 'rotate(180deg)' ) );
+check( 'details: the toggle script does not own the caret', false === strpos( $js, 'p20link-details-arrow' ) );
+check( 'details: JS toggles the panel, aria-expanded and the label', false !== strpos( $js, "label.textContent = open ? btn.getAttribute('data-show') : btn.getAttribute('data-hide');" ) );
+
+// No description -> no toggle and no panel at all (nothing to reveal);
+// the Share button is unaffected.
+$ns = call( $o, 'render_html', array(
+	'fountain' => array( 'url' => 'https://fountain.fm/discover', 'label' => 'Fountain', 'episode' => false, 'icon_url' => '', 'note' => 'discover' ),
+), $nr, false, 'S', 'A', 'https://example.test/podlink/?show=S' );
+check( 'details: without a description there is no toggle', false === strpos( $ns, 'p20link-details' ) );
+check( 'details: Share button unaffected without a description', false !== strpos( $ns, 'p20link-share-btn' ) );
+
+// The panel prints third-party RSS HTML through the prose-only allowlist
+// (ported from the music plugin's O31 review): no class/id can reach it,
+// so description markup can never win this plugin's own JS lookups.
+$evil = '<span class="p20link-share-btn"><a href="https://evil.test/x">hook</a></span>'
+	. '<div id="p20link-list">clobber</div>'
+	. '<p onclick="pwn()">evils</p> <script>alert(1)</script> Plain blurb.';
+$er = $nr;
+$er['description'] = $evil;
+$eh = call( $o, 'render_html', array(
+	'fountain' => array( 'url' => 'https://fountain.fm/discover', 'label' => 'Fountain', 'episode' => false, 'icon_url' => '', 'note' => 'discover' ),
+), $er, false, 'S', 'A', '' );
+$panel_ok = (bool) preg_match( '/<div class="p20link-details" id="[^"]+" hidden>(.*?)<\/div>/s', $eh, $pm );
+$evil_panel = $panel_ok ? $pm[1] : '';
+check( 'details: hostile panel located', $panel_ok && '' !== $evil_panel, 'panel markup missing' );
+check( 'details: no class/id reaches the panel', false === strpos( $evil_panel, 'class=' ) && false === strpos( $evil_panel, 'id=' ), $evil_panel );
+check( 'details: no event handler or script reaches the panel', false === strpos( $evil_panel, 'onclick' ) && false === strpos( $evil_panel, '<script' ), $evil_panel );
+check( 'details: the blurb\'s own prose still shows', false !== strpos( $evil_panel, 'Plain blurb.' ), $evil_panel );
+$passed = $GLOBALS['p20_last_kses_allowed'];
+check( 'details: panel passes DETAILS_ALLOWED_HTML', is_array( $passed ) && $passed === P20_Link_Resolver::DETAILS_ALLOWED_HTML, json_encode( $passed ) );
+$banned       = array( 'class', 'id', 'style', 'role', 'hidden', 'title', 'dir', 'lang' );
+$globals_hit  = array();
+foreach ( (array) $passed as $attrs ) {
+	foreach ( (array) $attrs as $attr => $v ) {
+		$attr = strtolower( (string) $attr );
+		if ( in_array( $attr, $banned, true ) || 0 === strpos( $attr, 'data-' ) || 0 === strpos( $attr, 'aria-' ) ) {
+			$globals_hit[] = $attr;
+		}
+	}
+}
+check( 'details: allowlist carries no global attributes', array() === $globals_hit, implode( ',', $globals_hit ) );
 
 // app_link()'s note must survive render()'s link assembly: on an episode page
 // where Fountain can only link the show, the button says "(opens Fountain)".

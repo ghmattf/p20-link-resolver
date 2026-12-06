@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0] - 2026-12-07
+
+- **"Show details" toggle with the show's (or episode's) description**, ported from the music plugin (Pro). A second button now sits at the right-hand edge of the Share row, directly under the cover art. When the target has a description, clicking it expands a panel - rendered above the "Listen to this podcast/episode:" heading - holding that description, and the button label flips to "Hide details". The panel ships hidden, wired with `aria-expanded` / `aria-controls`, and both labels travel as `data-show` / `data-hide`. With no description there is no button and no panel at all.
+- **The blurb comes from the Podcast Index** (`feed.description` / `episode.description`, where the music plugin reads Music Index): an episode page shows the episode's own description, a show page the show's. An episode without one of its own gets no toggle - same as the music plugin.
+- **The panel prints the description through a prose-only HTML allowlist** (`DETAILS_ALLOWED_HTML`: paragraphs, line breaks, emphasis, lists, blockquote/cite and links carrying `href` only - no global attributes). `wp_kses_post()` would have been the lazy choice, but core runs `_wp_add_global_attributes()` over every allowed tag, so `class`, `id`, `style`, `data-*` and `aria-*` would survive on `<span>`, `<div>` and `<a>` - and the panel renders above the app list, so third-party RSS HTML could inject an element matching this plugin's own first-match selectors (`.p20link-share-btn`, the launch logger). Not a script-injection fix: kses already blocks event handlers and bad URL protocols; this closes the DOM-clobbering/integrity hole.
+- **The caret is a drawn chevron, not a text glyph**, sitting in the same 1.25em icon slot Share gives its link emoji, stroked in that emoji's light blue-grey tone (`#6f8fb8`), and rotated 180° off `aria-expanded` in CSS - the toggle script never touches it, so caret, label and panel can never disagree.
+- New `description` column on `{prefix}p20link_cache` (`TABLE_VERSION` 4). Rows cached before the upgrade pick theirs up on their next background refresh (12 h default); until then a pre-upgrade row simply renders no toggle.
+
 ## [0.3.0] - 2026-11-30
 
 - Short share links, ported from the music plugin (Pro 1.20.40). The Share button now gives `/{page}/k3x9q2/` instead of `?show=&episode=`. A code is 6 characters from `abcdefghjkmnpqrstuvwxyz23456789` (no 0, o, 1, l, i), is created the first time someone clicks Share on a link (never on a plain page view) and is the same code for that show/episode from then on. Codes live in a new `{prefix}p20link_links` table (unique code, unique show|episode hash, hit count, last hit) created by a load-time version check, so Clear-cache never breaks a shared link.
