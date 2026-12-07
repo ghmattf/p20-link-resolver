@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Podcast 2.0 Link Resolver
  * Description: pod.link-style smart links for podcasts, limited to Podcasting 2.0 apps (Fountain, CurioCaster, Podverse, Podfriend, BoostMeBuddy, Castamatic, TrueFans, Podcast Index, Podcast Guru). Link to a show or a single episode by its podcast:guid / episode guid; metadata comes from the Podcast Index API. Shortcode: [p20link].
- * Version: 0.4.0
+ * Version: 0.4.1
  * Requires at least: 5.3
  * Requires PHP: 7.4
  * Author: Matt Finlay
@@ -49,7 +49,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class P20_Link_Resolver {
 
-	const VERSION             = '0.4.0';
+	const VERSION             = '0.4.1';
 	const PI_API              = 'https://api.podcastindex.org/api/1.0';
 	const REFRESH_DEFAULT     = 12;       // Hours between background refreshes.
 	const FAIL_TTL            = HOUR_IN_SECONDS;
@@ -1962,9 +1962,13 @@ class P20_Link_Resolver {
 	}
 
 	private function render_search_ui( $message = '' ) {
+		// data-post feeds the search pick's short-link mint: this page has
+		// no Share button for the JS to read the page id from, and the mint
+		// endpoint needs a published page holding the shortcode. 0 = no post
+		// context, which the JS treats as "long URL only".
 		ob_start();
 		?>
-		<div class="p20link-search">
+		<div class="p20link-search" data-post="<?php echo esc_attr( (string) (int) get_the_ID() ); ?>">
 			<h1 class="p20link-search-h1">PodcastLink</h1>
 			<h2 class="p20link-search-title"><?php esc_html_e( 'Find a podcast', 'p20-link' ); ?></h2>
 			<p class="p20link-search-subtitle"><?php esc_html_e( 'Search, pick a show (or one of its episodes) and get a link that opens it in Podcasting 2.0 apps.', 'p20-link' ); ?></p>
@@ -2770,8 +2774,34 @@ class P20_Link_Resolver {
 						var u = new URLSearchParams();
 						u.set('show', ref);
 						if (episode) { u.set('episode', episode); }
-						// Give the beacon a moment to leave before navigating.
-						setTimeout(function () { window.location.href = window.location.pathname + '?' + u.toString(); }, 150);
+						var longUrl = window.location.pathname + '?' + u.toString();
+						function leave(url) {
+							// Give the beacon a moment to leave before navigating.
+							setTimeout(function () { window.location.href = url; }, 150);
+						}
+
+						// Land on the short link the way the Share button does:
+						// /{page}/{code}/ carries no query string at all, so an
+						// episode guid that IS a url never has to travel in one
+						// (and a WAF that 406s urls in query strings - phafe.com's
+						// Mod_Security does - never sees one). Any failure of the
+						// mint (no pretty permalinks, no page id, unknown episode,
+						// rate limit, a blocked request) falls back to the long URL.
+						var post = root.getAttribute('data-post');
+						if (!post || '0' === post || !cfg.mintNonce) { leave(longUrl); return; }
+
+						var body = new FormData();
+						body.append('action', 'p20link_mint_link');
+						body.append('nonce', cfg.mintNonce);
+						body.append('show', ref);
+						body.append('episode', episode || '');
+						body.append('post', post);
+						fetch(cfg.ajaxUrl, { method: 'POST', body: body, credentials: 'same-origin' })
+							.then(function (r) { return r.json(); })
+							.then(function (j) {
+								leave(j && j.success && j.data && j.data.url ? j.data.url : longUrl);
+							})
+							.catch(function () { leave(longUrl); });
 					}
 
 					function renderShows() {
