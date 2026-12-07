@@ -64,6 +64,12 @@ The single running list of open work. Rules for maintaining it are in `AGENTS.md
 - **Status:** Done in 0.3.0 (branch `short-codes`) - delete this item once 0.3.0 is released and checked live.
 - **Check live:** a Share click on a `?show=` page, the short URL it returns, an unknown code, an old `?show=` link, and the short URL's preview in a link debugger.
 
+### 13. phafe.com Mod_Security 406s query strings that carry a URL value (episode guid that IS a URL)
+- **Status:** Open (plugin-side mitigation shipped in 0.4.1, 2026-12-07; the server-side Mod_Security exclusion on phafe.com remains - host config outside this repo)
+- **What:** reported live bug - `https://phafe.com/podcastlink/?show=…&episode=https%3A%2F%2Fapi.spreaker.com%2Fepisode%2F76836589` returned HTTP 406 "Not Acceptable" from **Mod_Security** before WordPress ever ran. Verified from the sandbox: any GET whose query string has `http://` / `https://` as a *value* 406s on phafe.com (also `example.com/?x=https://…`-style params on other paths, and single-encoded values); plain guids, `www.` domains, `mailto:` and bare `example.com` values pass; `admin-ajax.php` POSTs pass once sent with a full browser header set (bare-curl probes 406 on missing headers - do not misread those as a block). The plugin itself handles URL guids correctly: `guard_episode()` accepts them, `api_get()` `rawurlencode`s them into the PI query, so resolution works the moment the request reaches WordPress.
+- **Where / plugin-side fix:** `render_search_ui()` now carries `data-post="{page id}"`; `inline_js()`'s `go()` mints the short link (`p20link_mint_link`, same path the Share button uses) before navigating, falling back to `?show=&episode=` on every failure (no pretty permalinks, page id 0, no nonce, unknown episode, rate limit, blocked request). A `/page/{code}/` URL has no query string, so a URL guid never travels in one. Harness: `data-post` render check + 7 checks over `inline_js()`'s mint/fallback wiring.
+- **Remaining (host config):** hand-built or legacy long `?show=&episode=<url>` links still 406 before WordPress - a Mod_Security rule exclusion for the plugin's query params on phafe.com is needed there, not here. (README's Usage section now carries a WAF note pointing this out.)
+
 ## Closed decisions
 
 - **One edition only** (no standard/Pro split): decided by the user, 2026-11-11.

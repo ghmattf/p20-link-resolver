@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.1] - 2026-12-07
+
+- **A search pick now lands on the short link** (`/{page}/{code}/`) instead of `?show=&episode=`, minting the code on the pick through the same `p20link_mint_link` endpoint the Share button uses (show picks, episode picks and pasted share links all go through the same path). Every failure - no pretty permalinks, no page id on the search root, no mint nonce, an episode that doesn't resolve, the rate limit, a blocked request - falls back to the long URL exactly as before. The search root now carries `data-post="{page id}"` because the search page has no Share button for the script to read it from.
+- Why this matters beyond a tidier URL: an episode guid can itself be a URL (Spreaker-style `https://api.spreaker.com/episode/…`), and phafe.com's Mod_Security answers any GET whose query string carries a URL value with HTTP 406 **before WordPress runs** - that was the reported "episode fails to resolve" bug, not a plugin fault (the plugin handles URL guids fine: `guard_episode()` accepts them and `api_get()` `rawurlencode`s them into the Podcast Index query). A `/page/{code}/` URL has no query string at all, so a URL guid never travels in one, and the mint travels over `admin-ajax.php`, which the WAF does not block. Hand-built/legacy long links with a URL guid still need a Mod_Security exclusion on the host (see README's WAF note and OUTSTANDING #13).
+- Not live-tested: the mint-on-pick wiring was exercised against the harness (rendered `data-post`, the JS mint/fallback chain); the mint itself against a real WordPress + MySQL was not.
+
 ## [0.4.0] - 2026-12-07
 
 - **"Show details" toggle with the show's (or episode's) description**, ported from the music plugin (Pro). A second button now sits at the right-hand edge of the Share row, directly under the cover art. When the target has a description, clicking it expands a panel - rendered above the "Listen to this podcast/episode:" heading - holding that description, and the button label flips to "Hide details". The panel ships hidden, wired with `aria-expanded` / `aria-controls`, and both labels travel as `data-show` / `data-hide`. With no description there is no button and no panel at all.

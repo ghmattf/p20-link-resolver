@@ -17,6 +17,8 @@ https://example.com/podlink?show={podcast-guid}&episode={episode-guid}
 
 `show` is the `podcast:guid` (or a numeric Podcast Index feed id); `episode` is the episode's RSS `<guid>`.
 
+> **Server WAF note:** an episode guid can itself be a URL (Spreaker-style `https://api.spreaker.com/episode/…`), and some server firewalls reject any request whose query string carries a URL value - phafe.com's Mod_Security answers such links with HTTP 406 before WordPress runs. That is host configuration, not a plugin bug; the search UI and Share button sidestep it by landing on the short link, which has no query string at all. If you hand-build long `?show=&episode=` links with a URL guid, allowlist that pattern in your WAF.
+
 Inline placements work in any post or page:
 
 ```
@@ -56,7 +58,7 @@ Fountain's public URLs use **opaque Fountain ids**, not Podcast Index ids - the 
 - Cache table with stale-while-revalidate refresh (default 12 h, configurable), plus short negative caching for misses and a 30-day derived Fountain URL per row
 - Usage log (search picks and app launches - titles only, never raw ids) with View Log, Reports and Cache admin tabs
 - "Show details" toggle beside Share: it expands the podcast's own description from the Podcast Index (the episode's on an episode page, the show's otherwise) in a panel above the app list, and flips to "Hide details" with a caret that rotates. No description means no button at all. The blurb is third-party RSS HTML, so it is printed through a prose-only allowlist (paragraphs, emphasis, lists, blockquote/cite, links - no `class`/`id`/`style`/scripts); rows cached before the `description` column was added pick theirs up on their next background refresh
-- Short share links: the Share button gives a permanent short link such as `/podcastlink/k3x9q2/` (created the first time it is shared), and an unknown code opens the search page with a "link wasn't found" notice. Old `?show=` links keep working. Needs pretty permalinks and a published page holding `[p20link]`
+- Short share links: the Share button gives a permanent short link such as `/podcastlink/k3x9q2/` (created the first time it is shared), and a search pick navigates to one the same way (minted on the pick, falling back to the long `?show=&episode=` URL if minting isn't possible). An unknown code opens the search page with a "link wasn't found" notice. Old `?show=` links keep working. Needs pretty permalinks and a published page holding `[p20link]`
 - Open Graph / Twitter Card previews on link pages: the title is the show or episode title alone, the description reads "{episode} from {show}. Listen with your favorite podcast app." (or "{show} by {author}. ..."), and the image is a composed 1200x630 card (artwork on the left, title and show name on the right, plus a square variant) drawn on your server with PHP's GD/FreeType and saved under `wp-content/uploads/p20-link-resolver/cards/`. Titles with characters outside Latin letters and common punctuation, or a server without GD/FreeType, fall back to the plain artwork. Switch it off under Settings > Preview image
 - Per-IP rate limits on search, logging and visitor-driven upstream lookups
 

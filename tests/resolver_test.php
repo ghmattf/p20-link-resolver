@@ -684,6 +684,31 @@ check( 'disabled app hidden', false === strpos( $html, 'fountain.fm/show' ) && 9
 $html = $o->render( array() );
 check( 'no show -> search UI', false !== strpos( $html, 'p20link-search-input' ) );
 check( 'search UI has PodcastLink h1 on top', false !== strpos( $html, '<h1 class="p20link-search-h1">PodcastLink</h1>' ) && strpos( $html, 'p20link-search-h1' ) < strpos( $html, 'p20link-search-title' ) );
+
+// A search pick lands on the SHORT link, like the Share button: the mint
+// endpoint needs the id of the published page holding the shortcode, and
+// the search page has no Share button to read it from, so it travels on
+// the search root instead.
+$saved_post = isset( $GLOBALS['fake_post'] ) ? $GLOBALS['fake_post'] : null;
+$GLOBALS['fake_post'] = (object) array( 'ID' => 7 );
+$sui = call( $o, 'render_search_ui', array() );
+check( 'search: root carries the page id for the mint', (bool) preg_match( '/<div class="p20link-search" data-post="7">/', $sui ), $sui );
+if ( null === $saved_post ) {
+	unset( $GLOBALS['fake_post'] );
+} else {
+	$GLOBALS['fake_post'] = $saved_post;
+}
+
+// The pick's JS mints first and falls back to ?show=&episode= on every
+// failure mode (no pretty permalinks, no page id, unknown episode, rate
+// limit, a request the WAF blocks).
+$pick_js = call( $o, 'inline_js' );
+check( 'search pick: mints the short link', false !== strpos( $pick_js, "body.append('action', 'p20link_mint_link');" ) && false !== strpos( $pick_js, "body.append('nonce', cfg.mintNonce);" ) && false !== strpos( $pick_js, "body.append('show', ref);" ) );
+check( 'search pick: travels with the page id from the search root', false !== strpos( $pick_js, "root.getAttribute('data-post')" ) );
+check( 'search pick: no page id or nonce means the long URL at once', false !== strpos( $pick_js, "if (!post || '0' === post || !cfg.mintNonce) { leave(longUrl); return; }" ) );
+check( 'search pick: navigates to the minted short URL', false !== strpos( $pick_js, 'leave(j && j.success && j.data && j.data.url ? j.data.url : longUrl);' ) );
+check( 'search pick: any failure falls back to the long URL', false !== strpos( $pick_js, '.catch(function () { leave(longUrl); });' ) );
+check( 'search pick: the beacon still fires before navigating', false !== strpos( $pick_js, "beacon('p20link_log_open', extra);" ) );
 $GLOBALS['opts']['p20link_api_key'] = '';
 $html = $o->render( array( 'show' => 'abc-guid' ) );
 check( 'no credentials -> notice, no API call', false !== strpos( $html, 'not available' ) );
