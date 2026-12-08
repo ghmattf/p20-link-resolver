@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.2] - 2026-12-08
+
+- **Shortcode usage instructions on the settings page**: a "How to use" section now sits at the top of Settings → Podcast 2.0 Link, above "Podcast Index API" - the three shortcode forms (`[p20link]`, `[p20link show="PODCAST_GUID"]`, `[p20link show="PODCAST_GUID" episode="EPISODE_GUID"]`) with a one-line explanation each, plus a note on where the guids come from (the show's RSS feed), that attributes beat `?show=` / `?episode=` in the page URL, and that `header="false"` hides the show header. Purely informational; no settings behaviour changed.
+
 ## [0.4.1] - 2026-12-07
 
 - **A search pick now lands on the short link** (`/{page}/{code}/`) instead of `?show=&episode=`, minting the code on the pick through the same `p20link_mint_link` endpoint the Share button uses (show picks, episode picks and pasted share links all go through the same path). Every failure - no pretty permalinks, no page id on the search root, no mint nonce, an episode that doesn't resolve, the rate limit, a blocked request - falls back to the long URL exactly as before. The search root now carries `data-post="{page id}"` because the search page has no Share button for the script to read it from.
