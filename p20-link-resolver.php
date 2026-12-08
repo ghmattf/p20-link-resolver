@@ -2993,6 +2993,15 @@ JS;
 		<form method="post" action="options.php">
 			<?php settings_fields( 'p20link_settings' ); ?>
 
+			<h2><?php esc_html_e( 'How to use', 'p20-link' ); ?></h2>
+			<p><?php esc_html_e( 'Drop the shortcode on any page or post - either a plain search box, or one show / episode hardcoded by its guid:', 'p20-link' ); ?></p>
+			<ul style="list-style:disc;padding-left:1.2em">
+				<li><code>[p20link]</code> - <?php esc_html_e( 'a search box; visitors search, pick a show or episode and get a shareable link', 'p20-link' ); ?></li>
+				<li><code>[p20link show="PODCAST_GUID"]</code> - <?php esc_html_e( 'links for one show: its podcast:guid from the feed, or its numeric Podcast Index feed id', 'p20-link' ); ?></li>
+				<li><code>[p20link show="PODCAST_GUID" episode="EPISODE_GUID"]</code> - <?php esc_html_e( 'links for one episode: the episode guid from the same RSS feed', 'p20-link' ); ?></li>
+			</ul>
+			<p><em><?php esc_html_e( 'Guids come from the show\'s RSS feed (view its source); shortcode attributes beat ?show= / ?episode= in the page URL, and header="false" hides the show title and artwork.', 'p20-link' ); ?></em></p>
+
 			<h2><?php esc_html_e( 'Podcast Index API', 'p20-link' ); ?></h2>
 			<p><?php
 			printf(

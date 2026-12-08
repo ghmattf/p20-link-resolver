@@ -739,6 +739,10 @@ check( 'settings: icon preview per app', 10 === substr_count( $st, 'p20link-icon
 check( 'settings: default favicon preview', false !== strpos( $st, 'https://fountain.fm/favicon.ico' ) );
 check( 'settings: preview img is escaped', false !== strpos( $st, 'src="https://fountain.fm/favicon.ico"' ) );
 check( 'settings: icons without a usable favicon.ico preview their mirror', false !== strpos( $st, 'https://icons.duckduckgo.com/ip3/podcastindex.org.ico' ) && false !== strpos( $st, 'https://icons.duckduckgo.com/ip3/podfriend.com.ico' ) && false !== strpos( $st, 'https://icons.duckduckgo.com/ip3/app.podcastguru.io.ico' ) );
+$usage_at = strpos( $st, 'How to use' );
+$api_at   = strpos( $st, 'Podcast Index API' );
+check( 'settings: usage instructions render above the API section', false !== $usage_at && false !== $api_at && $usage_at < $api_at && false !== strpos( $st, '<code>[p20link]</code>' ) && false !== strpos( $st, '<code>[p20link show="PODCAST_GUID"]</code>' ) );
+check( 'settings: usage instructions cover the episode guid and header attribute', false !== strpos( $st, 'episode="EPISODE_GUID"' ) && false !== strpos( $st, 'header="false"' ) );
 $GLOBALS['opts']['p20link_apps']['fountain']['icon_url'] = 'https://example.test/custom.png';
 ob_start();
 call( $o, 'render_settings_tab' );
