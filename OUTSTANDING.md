@@ -37,23 +37,11 @@ The single running list of open work. Rules for maintaining it are in `AGENTS.md
 - **Status:** Open
 - **What:** `render_reports_tab()` offers only 7 / 30 / 90 days and all time; the music plugin also has custom ranges and an artist filter (here: a show filter).
 
-### 7. Music plugin: consider the official Fountain API
-- **Status:** Cross-repo - **now tracked as O28 in BOTH music repos** (`ghmattf/v4v-musiclink` and `ghmattf/v4v-musiclink-pro`, added 2026-11-21 at the user's request; that item carries the full plan). Nothing left to do here.
-- **What:** Fountain now has a documented public API (`api.fountain.fm/v1`, see `fountain.fm/docs.md`) - verified working 2026-11-12. This repo switched `fountain_id()` to it; the music plugin still uses the unofficial Next.js server-action (`fountain_try_resolve()`) with a self-healing `next-action` fingerprint that breaks on every Fountain redeploy (Pro) or resolves nothing at all (standard). `POST /v1/search/content` (query + `types`) might replace it for TRACK/ALBUM if its hits' `_guid` values match Music Index guids - unverified for music.
-- **Plan (music repo only):** probe `/v1/search/content` against a known music guid; if it matches, port `fountain_resolve()` to it, keeping the search-URL fallback. Implement only that repo's half there.
-
 ### 8. Document hardcoded shortcode attributes in the plugin description
 - **Status:** Open
 - **What:** `[p20link show="..." episode="..."]` hardcoding works and is documented in the file's USAGE comment block and README ("Inline placements"), but the plugin header `Description:` - what WordPress shows on the admin Plugins screen - only says "Shortcode: [p20link]" with no attribute hint.
 - **Where:** `p20-link-resolver.php` plugin header `Description:` (line 4).
 - **Plan:** append a compact example to the Description, e.g. `Shortcode: [p20link] or [p20link show="guid" episode="guid"]` (watch overall length - WP truncates long descriptions in the list view), and keep README in sync if the wording changes.
-
-### 9. Telegram preview not showing (reported 2026-11-12)
-- **Status:** Open (dedupe shipped in 0.1.4; page verified serving a single clean og set on 2026-11-16 - the @WebpageBot retest is still outstanding)
-- **What:** Matt tested a link with Telegram's Webpage Bot and got no OG image/text. Verified live 2026-11-12: the plugin emits full OG tags (title/description/image, `summary_large_image`) on `https://phafe.com/podcastlink/?show=…&episode=…`, fetched with the `TelegramBot` UA (200; robots.txt doesn't block Telegram; og:image is a reachable 1000×1000 2.4 MB gif, under Telegram's 5 MB limit). Likely causes: (a) the tested URL was the old `/podcast2-0linker/…` slug, which now 404s (page renamed) - Telegram shows nothing for 404s; (b) the bare `/podcastlink/` URL without `?show=` params, where the plugin early-returns and only the theme's tags remain (its `og:description` is a single space, no `og:image`); (c) theme duplicate og tags print before the plugin's - if Telegram reads the first `og:description` it gets the blank one. **Cause (c) addressed in 0.1.4:** `og_buffer_start()` / `og_buffer_end()` now buffer `wp_head`, strip every theme/SEO `og:`/`twitter:` meta, and append the plugin's own set (failed resolve leaves existing tags alone). **Retest 2026-11-16:** fetched the live param'd URL with the `TelegramBot` UA - the page now serves exactly one og set (`og:type`/`title`/`description`/`url`/`site_name` + `twitter:card`/`title`/`description`/`image`), all plugin-owned with real content, so the dedupe is deployed and cause (c) is gone. If @WebpageBot still shows nothing, the remaining suspects are Telegram's own preview cache of the old blank snapshot, and the og:image being a 2.4 MB GIF (Telegram link previews may skip GIFs - a jpg would be safer).
-- **Update 0.2.0:** the preview image is now a composed 1200x630 JPEG (not the feed's gif), so the "gif may be skipped" suspect no longer applies once 0.2.0 is deployed - retest in @WebpageBot then.
-- **Where:** `output_social_preview_meta()`, `og_buffer_start()`, `og_buffer_end()`; phafe.com theme og output; feed artwork (gif, feed-side).
-- **Plan:** re-send the full param'd `/podcastlink/` URL to @WebpageBot (the crawler's cache of the old snapshot may need to expire first); if text/image is still blank, swap the feed artwork gif for a jpg as og:image (feed-side, outside this repo).
 
 ### 11. Reverse slug-canonical and md5 share links in search
 - **Status:** Open (identified 2026-11-20)
@@ -74,6 +62,9 @@ The single running list of open work. Rules for maintaining it are in `AGENTS.md
 - **Plan (pick one):** (a) cheap - re-apply the same transform at a late priority (e.g. `add_filter( 'wp_robots', ..., 100 )`) so it runs after the site's rebuild; one line plus a harness check, then re-check live from here; (b) robust - when `link_not_found`, strip any existing `<meta name="robots">` from the `wp_head` buffer and print `noindex, follow` ourselves, the same pattern `og_buffer_start()` / `og_buffer_end()` already use for og: tags. The outside evidence cannot distinguish "rebuilds the array" from "prints its own tag", so (a) may be worthless on this site - (b) is the safe pick, (a) the cheap experiment.
 
 ## Closed decisions
+
+- **Telegram preview retest (old item 9)** - declined by the user 2026-12-08; the og dedupe (0.1.4) and the JPEG preview card (0.2.0) shipped, and the live page was verified serving exactly one clean og set on 2026-11-16. Don't re-propose the @WebpageBot retest.
+- **Music plugin's Fountain API migration (old item 7)** - removed from this repo 2026-12-08 at the user's request; it stays tracked as O28 in both music repos (`v4v-musiclink`, `v4v-musiclink-pro`). Nothing to do here.
 
 - **0.3.0 short-link live check (old item 12)** - completed 2026-12-08: the mint endpoint (page nonce + `data-post`), the returned short URLs, their OG preview payload, the unknown-code notice page and legacy `?show=` links were all verified live (codes `vv22hq` / `2v97p7` minted during the check, both still valid to click); the Spreaker URL-guid episode renders fully via `/2v97p7/`. The one defect it found is tracked as item 14 (noindex), the canonical/title gap as item 4.
 
