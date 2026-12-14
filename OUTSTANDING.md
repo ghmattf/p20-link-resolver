@@ -22,12 +22,6 @@ The single running list of open work. Rules for maintaining it are in `AGENTS.md
 - **What:** uninstalling leaves the two tables and all `p20link_*` options behind.
 - **Plan:** `uninstall.php` that drops `{prefix}p20link_cache` / `{prefix}p20link_log` and deletes the options and `p20l_*` transients. Confirm with the user first (the log is usage data).
 
-### 4. Document-title and canonical-URL overrides for shared links
-- **Status:** On hold (user deferred 2026-12-08; see the live evidence below for when it's picked up)
-- **What:** the music plugin rewrites `<title>` and the canonical URL for guid'd URLs; this plugin only adds Open Graph / Twitter tags (`output_social_preview_meta()`), so an SEO plugin may emit its own title/canonical for `?show=` pages.
-- **Plan:** port `override_document_title` / canonical fix from `ghmattf/v4v-musiclink-pro`, behind the existing social-preview setting. Needs the harness extended with a few more WordPress stubs.
-- **Live evidence 2026-12-08 (phafe.com):** every link page - `?show=`, both short URLs (`/vv22hq/`, `/2v97p7/`), the unknown-code page - serves exactly ONE `<link rel="canonical" href="https://phafe.com/podcastlink/">` pointing at the bare search page; `<title>` is `PodcastLink - Ph@fe` everywhere. The plugin emits no `rel=canonical` of its own (its "own canonical" in 0.3.0 means og:url + `redirect_canonical` suppression, both verified correct), so the site component's tag would consolidate every link page into the search page for indexing. Social previews are unaffected - og:url / og:title / og:description / og:image were verified correct on both short URLs the same day. The port must REPLACE the existing canonical tag (exactly one is served today), not add a second one.
-
 ### 5. Internationalisation
 - **Status:** Open
 - **What:** strings use the `p20-link` text domain but there is no `.pot` file or `load_plugin_textdomain()` call.

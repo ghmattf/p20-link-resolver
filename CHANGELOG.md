@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.3] - 2026-12-15
+
+- **Link previews** (reported: two short links not previewing in Telegram):
+  - Link pages now carry their own canonical URL and `<title>` instead of the search page's.
+  - The `og:` / `twitter:` tags print ahead of everything else in `wp_head`.
+  - A failed Podcast Index lookup now emits generic tags (page title, site logo) instead of none.
+  - Emoji no longer stop the preview card being drawn, and source artwork up to 10 MB is accepted.
+- Not live-tested: checked against the offline harness only; the Telegram preview has not been retried.
+
 ## [0.4.2] - 2026-12-08
 
 - **Shortcode usage instructions on the settings page**: a "How to use" section now sits at the top of Settings → Podcast 2.0 Link, above "Podcast Index API" - the three shortcode forms (`[p20link]`, `[p20link show="PODCAST_GUID"]`, `[p20link show="PODCAST_GUID" episode="EPISODE_GUID"]`) with a one-line explanation each, plus a note on where the guids come from (the show's RSS feed), that attributes beat `?show=` / `?episode=` in the page URL, and that `header="false"` hides the show header. Purely informational; no settings behaviour changed.

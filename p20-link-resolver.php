@@ -151,6 +151,9 @@ class P20_Link_Resolver {
 	/** Our og/twitter meta HTML, held until the buffer closes (or emitted directly). */
 	private $og_meta_html = '';
 
+	/** Preview fields worked out on template_redirect, reused by wp_head. */
+	private $preview = null;
+
 	public function __construct() {
 		add_shortcode( 'p20link', array( $this, 'render' ) );
 		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_assets' ) );
@@ -159,6 +162,9 @@ class P20_Link_Resolver {
 		add_filter( 'wp_robots', array( $this, 'robots_for_unknown_link' ) );
 		add_action( 'wp_ajax_p20link_mint_link', array( $this, 'ajax_mint_link' ) );
 		add_action( 'wp_ajax_nopriv_p20link_mint_link', array( $this, 'ajax_mint_link' ) );
+		add_action( 'template_redirect', array( $this, 'maybe_buffer_page' ) );
+		add_filter( 'get_canonical_url', array( $this, 'fix_canonical_url' ), PHP_INT_MAX );
+		add_filter( 'pre_get_document_title', array( $this, 'override_document_title' ), PHP_INT_MAX );
 		add_action( 'wp_head', array( $this, 'og_buffer_start' ), 0 );
 		add_action( 'wp_head', array( $this, 'output_social_preview_meta' ) );
 		add_action( 'wp_head', array( $this, 'og_buffer_end' ), 999 );
@@ -2025,8 +2031,8 @@ class P20_Link_Resolver {
 
 	/**
 	 * Close the buffer: strip every og:/twitter: meta the head accumulated,
-	 * then append our own set (only if we built one - a failed resolve leaves
-	 * the existing tags alone rather than blanking the preview).
+	 * then print our own set AHEAD of everything else wp_head produced, so a
+	 * scraper meets them before the theme's scripts and styles.
 	 */
 	public function og_buffer_end() {
 		if ( ! $this->og_buffered ) {
@@ -2045,27 +2051,40 @@ class P20_Link_Resolver {
 			'',
 			$html
 		);
-		echo $html . $ours; // phpcs:ignore WordPress.Security.EscapeOutput
+		echo $ours . $html; // phpcs:ignore WordPress.Security.EscapeOutput
 	}
 
-	public function output_social_preview_meta() {
-		$this->og_meta_html = '';
-		if ( ! $this->wants_preview() ) {
-			return;
-		}
-		$show = $this->request_arg( 'show' );
-		if ( '' === $show ) {
-			return;
-		}
+	/** True on a link page: previews on, shortcode page, a show named by the request. */
+	private function is_link_preview_request() {
+		return $this->wants_preview() && '' !== $this->request_arg( 'show' );
+	}
+
+	/**
+	 * Title, description, image and URL for this request's preview. A failed
+	 * lookup still returns a generic set ('resolved' false), so a crawler never
+	 * gets a link page with no preview at all.
+	 */
+	private function preview_fields() {
+		$show    = $this->request_arg( 'show' );
 		$post    = get_post();
 		$episode = $this->request_arg( 'episode' );
 
 		$this->resolve_budgeted = true;
 		$r                      = $this->resolve_release( $show, $episode ); // Never queues a refresh (refresh_allowed is render-only).
-		if ( ! $r ) {
-			return;
-		}
+		$url                    = $this->page_url( $show, $episode );
 
+		if ( ! $r ) {
+			$title = (string) get_the_title( $post );
+			return array(
+				'resolved' => false,
+				'title'    => $title,
+				'desc'     => __( 'Listen with your favorite podcast app.', 'p20-link' ),
+				'image'    => $this->site_image_url(),
+				'alt'      => '',
+				'url'      => $url,
+				'extra'    => array(),
+			);
+		}
 		$has_ep = $r['episode_wanted'] && ! $r['episode_missing'] && '' !== $r['episode_title'];
 		// An episode's title stands alone: the show moves into the description,
 		// so the two never repeat each other.
@@ -2073,7 +2092,6 @@ class P20_Link_Resolver {
 		$desc   = $this->preview_description( $r, $has_ep );
 		$image  = $has_ep && $r['episode_image'] ? $r['episode_image'] : $r['image'];
 		$alt    = $image ? sprintf( /* translators: %s: show or episode title. */ __( 'Artwork for %s', 'p20-link' ), $title ) : '';
-		$url    = $this->page_url( $show, $episode );
 		$extra  = array();
 
 		$cards = $image ? $this->maybe_compose_cards( array(
@@ -2094,6 +2112,92 @@ class P20_Link_Resolver {
 				'square' => $cards['square'],
 			);
 		}
+
+		return array(
+			'resolved' => true,
+			'title'    => (string) $title,
+			'desc'     => $desc,
+			'image'    => (string) $image,
+			'alt'      => $alt,
+			'url'      => $url,
+			'extra'    => $extra,
+		);
+	}
+
+	/** The theme's logo, else the site icon, else nothing. */
+	private function site_image_url() {
+		$logo_id = get_theme_mod( 'custom_logo' );
+		$logo    = $logo_id ? wp_get_attachment_image_url( $logo_id, 'full' ) : '';
+		return $logo ? (string) $logo : (string) get_site_icon_url( 512 );
+	}
+
+	/**
+	 * Buffers a link page so its canonical tag and <title> can be corrected
+	 * whichever theme or SEO component printed them. The fields are worked out
+	 * here, not inside the output handler: drawing a card uses output
+	 * buffering, which PHP forbids in a handler.
+	 */
+	public function maybe_buffer_page() {
+		if ( ! $this->is_link_preview_request() ) {
+			return;
+		}
+		$this->preview = $this->preview_fields();
+		ob_start( array( $this, 'rewrite_head' ) );
+	}
+
+	public function rewrite_head( $html ) {
+		$end = stripos( $html, '</head>' );
+		if ( null === $this->preview || false === $end ) {
+			return $html;
+		}
+		$head = substr( $html, 0, $end );
+		$rest = substr( $html, $end );
+
+		// Callbacks, so a "$1" in a URL or title is never read as a backreference.
+		$link = '<link rel="canonical" href="' . esc_url( $this->preview['url'] ) . '" />';
+		$head = (string) preg_replace_callback(
+			'#<link\b[^>]*\brel\s*=\s*["\']canonical["\'][^>]*>#i',
+			function () use ( $link ) {
+				return $link;
+			},
+			$head
+		);
+		if ( $this->preview['resolved'] ) {
+			$title = '<title>' . esc_html( $this->preview['title'] ) . '</title>';
+			$head  = (string) preg_replace_callback(
+				'#<title\b[^>]*>.*?</title>#is',
+				function () use ( $title ) {
+					return $title;
+				},
+				$head,
+				1
+			);
+		}
+		return $head . $rest;
+	}
+
+	/** Core's canonical tag: the link's own URL, not the bare search page. */
+	public function fix_canonical_url( $url ) {
+		return null !== $this->preview && '' !== $this->preview['url'] ? $this->preview['url'] : $url;
+	}
+
+	/** Core echoes this value as it is, and titles come from the Podcast Index: escape here. */
+	public function override_document_title( $title ) {
+		return null !== $this->preview && $this->preview['resolved'] ? esc_html( $this->preview['title'] ) : $title;
+	}
+
+	public function output_social_preview_meta() {
+		$this->og_meta_html = '';
+		if ( ! $this->is_link_preview_request() ) {
+			return;
+		}
+		$fields = null !== $this->preview ? $this->preview : $this->preview_fields();
+		$title  = $fields['title'];
+		$desc   = $fields['desc'];
+		$image  = $fields['image'];
+		$alt    = $fields['alt'];
+		$url    = $fields['url'];
+		$extra  = $fields['extra'];
 
 		$meta = array(
 			array( 'property', 'og:type', 'website' ),
@@ -2187,6 +2291,7 @@ class P20_Link_Resolver {
 			return null;
 		}
 		foreach ( array( 'label', 'title', 'artist', 'from', 'album', 'cta', 'url' ) as $key ) {
+			$spec[ $key ] = $this->card_text( $spec[ $key ] );
 			if ( ! P20_Link_Resolver_Card::text_supported( $spec[ $key ] ) ) {
 				return null;
 			}
@@ -2236,8 +2341,20 @@ class P20_Link_Resolver {
 	}
 
 	/**
+	 * Card text without emoji and other pictographs, which the embedded font
+	 * lacks. Letters it lacks (Cyrillic, CJK) stay, and still mean no card.
+	 */
+	private function card_text( $text ) {
+		if ( P20_Link_Resolver_Card::text_supported( $text ) ) {
+			return (string) $text;
+		}
+		$clean = preg_replace( '/(?![\x{2122}])[\p{So}\x{200D}\x{20E3}\x{FE0E}\x{FE0F}\x{1F3FB}-\x{1F3FF}\x{E0020}-\x{E007F}]/u', '', (string) $text );
+		return trim( (string) preg_replace( '/\s{2,}/u', ' ', (string) $clean ) );
+	}
+
+	/**
 	 * Downloads the artwork (public hosts only via wp_safe_remote_get, no
-	 * redirect followed beyond 3, 8 s, 5 MB, real image types only, bounded
+	 * redirect followed beyond 3, 8 s, 10 MB, real image types only, bounded
 	 * pixel count) and draws both cards, each written atomically. True only
 	 * when both exist.
 	 */
@@ -2252,14 +2369,14 @@ class P20_Link_Resolver {
 		$response = wp_safe_remote_get( $art_url, array(
 			'timeout'             => 8,
 			'redirection'         => 3,
-			'limit_response_size' => 5 * MB_IN_BYTES,
+			'limit_response_size' => 10 * MB_IN_BYTES + 1, // One over, so a cut-off file is detected.
 			'user-agent'          => 'P20-Link-Resolver/' . self::VERSION . '; ' . home_url(),
 		) );
 		if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
 			return false;
 		}
 		$bytes = (string) wp_remote_retrieve_body( $response );
-		if ( '' === $bytes || strlen( $bytes ) > 5 * MB_IN_BYTES ) {
+		if ( '' === $bytes || strlen( $bytes ) > 10 * MB_IN_BYTES ) {
 			return false;
 		}
 

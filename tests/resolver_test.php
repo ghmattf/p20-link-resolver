@@ -82,6 +82,9 @@ function wp_rand( $a, $b ) { return empty( $GLOBALS['rand_seq'] ) ? $b : array_s
 function add_filter() {}
 function is_admin() { return false; }
 function current_time() { return '2026-11-30 12:00:00'; }
+function get_theme_mod() { return false; }
+function wp_get_attachment_image_url() { return false; }
+function get_site_icon_url() { return 'https://example.test/icon.png'; }
 function get_the_ID() { return isset( $GLOBALS['fake_post']->ID ) ? $GLOBALS['fake_post']->ID : 0; }
 function absint( $n ) { return abs( (int) $n ); }
 function get_page_by_path( $path ) { return isset( $GLOBALS['pages'][ $path ] ) ? $GLOBALS['pages'][ $path ] : null; }
@@ -786,6 +789,7 @@ check( 'preview: show description is "{show} by {author}. Listen ..."', false !=
 check( 'og buffer: theme blank og:description stripped', false === strpos( $out, 'content=" "' ) && 1 === substr_count( $out, 'og:description' ) );
 check( 'og buffer: theme twitter card replaced', 1 === substr_count( $out, 'twitter:card' ) );
 check( 'og buffer: non-og head tags kept', false !== strpos( $out, '<title>Theme Title</title>' ) );
+check( 'og buffer: our tags come first', strpos( $out, 'og:title' ) < strpos( $out, '<title>Theme Title' ) );
 $bp = new ReflectionProperty( $o, 'og_buffered' );
 $bp->setAccessible( true );
 check( 'og buffer: closed after end', false === $bp->getValue( $o ) );
@@ -800,7 +804,7 @@ $out = ob_get_clean();
 check( 'og buffer: skipped without show arg', false !== strpos( $out, 'content=" "' ) );
 $_GET['show'] = 'abc-guid';
 
-// Failed resolve -> our tags empty -> theme tags left alone (no blank strip).
+// Failed resolve -> generic tags, so the page never goes out with no preview.
 $_GET['show'] = 'nope-guid';
 $GLOBALS['http_mock'] = array( '/podcasts/byguid' => array( 'code' => 200, 'body' => json_encode( array( 'feed' => array() ) ) ) );
 ob_start();
@@ -809,7 +813,20 @@ echo "<meta property=\"og:description\" content=\" \" />\n";
 $o->output_social_preview_meta();
 $o->og_buffer_end();
 $out = ob_get_clean();
-check( 'og buffer: failed resolve keeps theme tags', false !== strpos( $out, 'content=" "' ) && false === strpos( $out, 'og:title' ) );
+check( 'og buffer: failed resolve emits fallback tags', false === strpos( $out, 'content=" "' ) && false !== strpos( $out, 'og:title" content="Podcast Link"' ) && false !== strpos( $out, 'og:image" content="https://example.test/icon.png"' ) );
+// --- page rewrite: canonical and <title> name the link, not the search page ---
+$pv = new ReflectionProperty( $o, 'preview' );
+$pv->setAccessible( true );
+$page = '<head><title>PodcastLink - Site</title><link href="https://example.test/podlink/" rel=\'canonical\' /></head><body><title>svg</title></body>';
+$pv->setValue( $o, array( 'resolved' => true, 'title' => 'A $1 <b>', 'url' => 'https://example.test/podlink/abc234/' ) );
+$fixed = $o->rewrite_head( $page );
+check( 'head: canonical replaced', false !== strpos( $fixed, '<link rel="canonical" href="https://example.test/podlink/abc234/" />' ) && 1 === substr_count( $fixed, 'canonical' ) );
+check( 'head: title replaced and escaped', false !== strpos( $fixed, '<title>A $1 &lt;b&gt;</title>' ) && false !== strpos( $fixed, '<title>svg</title>' ) );
+check( 'canonical filter returns the link URL', 'https://example.test/podlink/abc234/' === $o->fix_canonical_url( 'x' ) );
+check( 'document title filter is escaped', 'A $1 &lt;b&gt;' === $o->override_document_title( '' ) );
+$pv->setValue( $o, null );
+check( 'head: untouched off link pages', $page === $o->rewrite_head( $page ) && 'x' === $o->fix_canonical_url( 'x' ) && '' === $o->override_document_title( '' ) );
+check( 'cards: emoji dropped from card text', 'Rock Night' === call( $o, 'card_text', "Rock \u{1F3B8} Night \u{2764}\u{FE0F}" ) );
 unset( $_GET['show'], $GLOBALS['is_singular'], $GLOBALS['fake_post'] );
 $GLOBALS['opts']['p20link_social_preview'] = 'on';
 
