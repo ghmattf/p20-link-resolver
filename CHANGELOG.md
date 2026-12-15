@@ -7,7 +7,7 @@
   - The `og:` / `twitter:` tags print ahead of everything else in `wp_head`.
   - A failed Podcast Index lookup now emits generic tags (page title, site logo) instead of none.
   - Emoji no longer stop the preview card being drawn, and source artwork up to 10 MB is accepted.
-- Not live-tested: checked against the offline harness only; the Telegram preview has not been retried.
+- Confirmed working on the live site (reported by the maintainer, 2026-12-15).
 
 ## [0.4.2] - 2026-12-08
 
